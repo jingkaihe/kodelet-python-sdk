@@ -173,6 +173,83 @@ class ContextCompactedData(TypedDict):
     beforeCurrentUser: bool
 
 
+ConversationSearchMatchKind: TypeAlias = Literal["title", "text", "tool-use", "compaction"]
+
+
+class ConversationSearchMatch(TypedDict):
+    """Highlighted excerpt of a search match; matched terms are wrapped in ``**``.
+
+    ``entryIndex`` is the entry's position in the transcript; the title uses -1.
+    """
+
+    entryIndex: int
+    role: NotRequired[str]
+    kind: ConversationSearchMatchKind
+    snippet: str
+
+
+class ConversationSearchResult(TypedDict):
+    """One conversation returned by :meth:`Client.search_conversations`."""
+
+    id: str
+    title: str
+    cwd: NotRequired[str]
+    runnerId: NotRequired[str]
+    createdAt: str
+    updatedAt: str
+    messageCount: int
+    matchCount: int
+    matches: list[ConversationSearchMatch]
+
+
+class ConversationSearchResults(TypedDict):
+    """One page of matching conversations, most relevant first.
+
+    ``total`` counts every matching conversation, not only this page.
+    ``searchPending`` counts conversations not yet indexed; results may be
+    incomplete while it is nonzero.
+    """
+
+    conversations: list[ConversationSearchResult]
+    total: int
+    searchPending: int
+
+
+ConversationFormat: TypeAlias = Literal["markdown", "messages"]
+
+
+class ConversationMessage(TypedDict):
+    """One display message of a saved conversation."""
+
+    role: str
+    content: str
+
+
+class Conversation(TypedDict):
+    """A saved conversation returned by :meth:`Client.get_conversation`.
+
+    ``markdown`` is set for the ``markdown`` format and ``messages`` for the
+    ``messages`` format.
+    """
+
+    id: str
+    title: str
+    cwd: NotRequired[str]
+    runnerId: NotRequired[str]
+    createdAt: str
+    updatedAt: str
+    markdown: NotRequired[str]
+    messages: NotRequired[list[ConversationMessage]]
+
+
+class ConversationNotFoundError(RuntimeError):
+    """Raised when the daemon has no conversation with the requested ID."""
+
+    def __init__(self, conversation_id: str) -> None:
+        super().__init__(f"Conversation not found: {conversation_id}")
+        self.conversation_id = conversation_id
+
+
 class SpawnOptions(TypedDict, total=False):
     cwd: str
     env: Mapping[str, str]
@@ -283,6 +360,14 @@ __all__ = [
     "ClientOptions",
     "CompactionMarker",
     "ContextCompactedData",
+    "Conversation",
+    "ConversationFormat",
+    "ConversationMessage",
+    "ConversationNotFoundError",
+    "ConversationSearchMatch",
+    "ConversationSearchMatchKind",
+    "ConversationSearchResult",
+    "ConversationSearchResults",
     "CreateSessionOptions",
     "DrainableBinaryWriter",
     "Profile",

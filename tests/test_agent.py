@@ -17,6 +17,7 @@ from kodelet_sdk import (
     Client,
     CompactionMarker,
     ContextCompactedData,
+    ConversationNotFoundError,
     CreateSessionOptions,
     ExecutionOptions,
     Extension,
@@ -43,6 +44,8 @@ class FakeACPProcess(SpawnedProcess):
         steering_supported: bool = True,
         extension_version: Any = None,
         hierarchy_version: Any = None,
+        conversations_version: Any = None,
+        on_conversation: Callable[[Mapping[str, Any], FakeACPProcess], None] | None = None,
     ) -> None:
         self.stdout = _QueueLineReader()
         self.stderr = _QueueLineReader()
@@ -58,6 +61,8 @@ class FakeACPProcess(SpawnedProcess):
         self._steering_supported = steering_supported
         self._extension_version = extension_version
         self._hierarchy_version = hierarchy_version
+        self._conversations_version = conversations_version
+        self._on_conversation = on_conversation
         self._server_id = 0
         self._server_pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self.server_responses: list[dict[str, Any]] = []
@@ -195,6 +200,8 @@ class FakeACPProcess(SpawnedProcess):
                            if self._extension_version is not None else {}),
                         **({"conversationHierarchy": {"version": self._hierarchy_version}}
                            if self._hierarchy_version is not None else {}),
+                        **({"conversations": {"version": self._conversations_version}}
+                           if self._conversations_version is not None else {}),
                     },
                 },
             )
@@ -232,17 +239,24 @@ class FakeACPProcess(SpawnedProcess):
         if method == "_session/steering":
             self._respond(request_id, self._steer_result)
             return
+        if (
+            isinstance(method, str)
+            and method.startswith("_conversation/")
+            and self._on_conversation is not None
+        ):
+            self._on_conversation(request, self)
+            return
         self._respond_error(request_id, f"Unexpected method: {method}")
 
     def _respond(self, request_id: Any, result: Any) -> None:
         self.write({"jsonrpc": "2.0", "id": request_id, "result": result})
 
-    def _respond_error(self, request_id: Any, message: str) -> None:
+    def _respond_error(self, request_id: Any, message: str, code: int = -32601) -> None:
         self.write(
             {
                 "jsonrpc": "2.0",
                 "id": request_id,
-                "error": {"code": -32601, "message": message},
+                "error": {"code": code, "message": message},
             }
         )
 
@@ -304,6 +318,9 @@ def test_agent_package_preserves_public_reexports() -> None:
     assert kodelet_sdk.SessionSteerResult is SessionSteerResult
     assert kodelet_sdk.CompactionMarker is CompactionMarker
     assert kodelet_sdk.ContextCompactedData is ContextCompactedData
+    assert agent.ConversationNotFoundError is ConversationNotFoundError
+    assert kodelet_sdk.Conversation is agent.Conversation
+    assert kodelet_sdk.ConversationSearchResults is agent.ConversationSearchResults
     assert client_module.Client is Client
 
 
@@ -1904,6 +1921,124 @@ async def test_acp_rpc_requires_advertised_steering_capability() -> None:
     )
 
     await rpc.close()
+
+
+_SEARCH_RESULT: dict[str, Any] = {
+    "conversations": [
+        {
+            "id": "conv-9",
+            "title": "Search design",
+            "cwd": "/srv/project",
+            "runnerId": "runner-a",
+            "createdAt": "2026-09-29T18:23:12Z",
+            "updatedAt": "2026-09-29T18:23:12Z",
+            "messageCount": 4,
+            "matchCount": 2,
+            "matches": [{
+                "entryIndex": 1,
+                "role": "user",
+                "kind": "text",
+                "snippet": "add a **search** tool",
+            }],
+        }
+    ],
+    "total": 7,
+    "searchPending": 1,
+}
+
+
+def _respond_to_conversation(request: Mapping[str, Any], process: FakeACPProcess) -> None:
+    params = request["params"]
+    if request["method"] == "_conversation/search":
+        process._respond(request["id"], _SEARCH_RESULT)
+    elif params["conversationId"] != "conv-9":
+        process._respond_error(request["id"], "conversation not found", code=-32002)
+    elif params["format"] == "messages":
+        process._respond(request["id"], {
+            "id": "conv-9",
+            "title": "Search design",
+            "messages": [{"role": "user", "content": "hello"}],
+        })
+    else:
+        process._respond(request["id"], {
+            "id": "conv-9",
+            "title": "Search design",
+            "markdown": "# Conversation\n",
+        })
+
+
+@pytest.mark.asyncio
+async def test_conversation_search_and_get_use_short_lived_acp_without_runner() -> None:
+    calls: list[list[str]] = []
+    processes: list[FakeACPProcess] = []
+
+    def spawn(_command: str, args: Sequence[str], _options: SpawnOptions) -> FakeACPProcess:
+        calls.append(list(args))
+        process = FakeACPProcess(conversations_version=1, on_conversation=_respond_to_conversation)
+        processes.append(process)
+        return process
+
+    client = Client(spawn=spawn, server="http://daemon", runner="runner-one")
+    assert await client.search_conversations(
+        " search tool ", cwd=" /srv/project ", runner_id="runner-a", limit=5, offset=10, matches=2
+    ) == _SEARCH_RESULT
+    await client.searchConversations("fts5")
+    markdown = await client.get_conversation(" conv-9 ", truncate_tool_results=True)
+    assert markdown.get("markdown") == "# Conversation\n"
+    messages = await client.getConversation("conv-9", format="messages")
+    assert messages.get("messages") == [{"role": "user", "content": "hello"}]
+    with pytest.raises(ConversationNotFoundError) as missing:
+        await client.get_conversation("gone")
+    assert missing.value.conversation_id == "gone"
+
+    assert calls == [["acp", "--server", "http://daemon"]] * 5
+    assert [
+        (request["method"], request["params"])
+        for process in processes
+        for request in process.requests
+        if request["method"] != "initialize"
+    ] == [
+        ("_conversation/search", {
+            "query": "search tool", "cwd": "/srv/project", "runnerId": "runner-a",
+            "limit": 5, "offset": 10, "matches": 2,
+        }),
+        ("_conversation/search", {"query": "fts5"}),
+        ("_conversation/get", {
+            "conversationId": "conv-9", "format": "markdown", "truncateToolResults": True,
+        }),
+        ("_conversation/get", {"conversationId": "conv-9", "format": "messages"}),
+        ("_conversation/get", {"conversationId": "gone", "format": "markdown"}),
+    ]
+    assert all(process._closed.is_set() for process in processes)
+    assert not client._rpcs, "each call closes its ACP process, including on RPC error"
+
+    with pytest.raises(ValueError, match="non-empty search query"):
+        await client.search_conversations(" ")
+    with pytest.raises(ValueError, match="non-empty conversation ID"):
+        await client.get_conversation(" ")
+    with pytest.raises(ValueError, match="markdown or messages"):
+        await client.get_conversation("conv-9", format=cast(Any, "html"))
+    assert len(calls) == 5, "invalid arguments never start kodelet acp"
+
+
+@pytest.mark.asyncio
+async def test_conversation_methods_require_capability_and_the_requested_transcript() -> None:
+    def unsupported(_command: str, _args: Sequence[str], _options: SpawnOptions) -> FakeACPProcess:
+        return FakeACPProcess()
+
+    with pytest.raises(RuntimeError, match="conversations version 1"):
+        await Client(spawn=unsupported).search_conversations("fts5")
+
+    def markdown_only(
+        _command: str, _args: Sequence[str], _options: SpawnOptions
+    ) -> FakeACPProcess:
+        def respond(request: Mapping[str, Any], process: FakeACPProcess) -> None:
+            process._respond(request["id"], {"id": "conv-9", "markdown": "# Conversation\n"})
+
+        return FakeACPProcess(conversations_version=1, on_conversation=respond)
+
+    with pytest.raises(RuntimeError, match="Invalid _conversation/get response"):
+        await Client(spawn=markdown_only).get_conversation("conv-9", format="messages")
 
 
 @pytest.mark.asyncio

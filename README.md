@@ -183,6 +183,25 @@ response = await run_task
 
 Steering requires host support. `injected` means guidance was queued, not necessarily consumed. If the turn has just ended, the result is `promptRequired`; steering never starts a new turn automatically.
 
+### Searching and reading conversations
+
+Search saved conversations and read a transcript without a session or shelling out to `kodelet conversation`:
+
+```python
+from kodelet_sdk import Client
+
+client = Client()
+results = await client.search_conversations('"search index" sqlite', cwd="/srv/project", limit=5)
+for found in results["conversations"]:
+    print(found["id"], found["title"], [match["snippet"] for match in found["matches"]])
+
+# Raises ConversationNotFoundError for an unknown conversation.
+conversation = await client.get_conversation(results["conversations"][0]["id"])
+print(conversation["markdown"])
+```
+
+Search follows `kodelet conversation search`, most relevant first: bare words match as prefixes, `"quoted text"` matches an exact phrase, and all terms must appear in the same message. `cwd` and `runner_id` filter results; `limit` (1-100, default 10) and `offset` page through them; and `matches` (1-10, default 3) sets the highlighted excerpts per conversation, with matched terms wrapped in `**`. `total` counts every match, and a nonzero `searchPending` means the index is still catching up. `get_conversation()` returns `markdown` by default, the transcript with tool calls and results after a metadata header, as `kodelet conversation show --format markdown` prints it; `format="messages"` returns role and content `messages` instead, and `truncate_tool_results=True` shortens verbose tool results in Markdown. Each call runs a short-lived `kodelet acp` that never selects a runner and requires a Kodelet release with ACP conversation methods.
+
 ## Extension registration
 
 Create an `Extension(name=..., version=...)`, then register synchronous or asynchronous handlers:

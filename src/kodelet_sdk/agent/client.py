@@ -14,6 +14,9 @@ from .transport import spawn_acp
 from .types import (
     AgentUIHandlers,
     ClientOptions,
+    Conversation,
+    ConversationFormat,
+    ConversationSearchResults,
     CreateSessionOptions,
     Profile,
     SpawnedProcess,
@@ -45,6 +48,9 @@ class Client:
         for flag in ("server", "runner"):
             if value := resolved_options.get(flag):
                 self._endpoint_args.extend([f"--{flag}", str(value)])
+        # Conversation requests never select a runner.
+        server_option = resolved_options.get("server")
+        self._server_args = ["--server", str(server_option)] if server_option else []
         if command is not None:
             resolved_options["command"] = command
         if cwd is not None:
@@ -153,6 +159,120 @@ class Client:
         """CamelCase alias for :meth:`create_session`."""
 
         return await self.create_session(*args, **kwargs)
+
+    async def search_conversations(
+        self,
+        query: str,
+        *,
+        cwd: str | None = None,
+        runner_id: str | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
+        matches: int | None = None,
+    ) -> ConversationSearchResults:
+        """Search saved conversations by full text, most relevant first.
+
+        Bare words match as prefixes and ``"quoted text"`` as an exact phrase;
+        all terms must appear in the same message. Each call runs a short-lived
+        ``kodelet acp`` that never selects a runner.
+
+        :param query: Search terms.
+        :param cwd: Keep only conversations saved with this exact absolute directory.
+        :param runner_id: Keep only conversations on this runner.
+        :param limit: Maximum number of conversations, 1-100; defaults to 10.
+        :param offset: Skip this many of the most relevant conversations.
+        :param matches: Highlighted excerpts per conversation, 1-10; defaults to 3.
+        """
+
+        query = query.strip() if isinstance(query, str) else ""
+        if not query:
+            raise ValueError("query must be a non-empty search query")
+        params: dict[str, Any] = {"query": query}
+        for key, text in (("cwd", cwd), ("runnerId", runner_id)):
+            if text and text.strip():
+                params[key] = text.strip()
+        for key, number in (("limit", limit), ("offset", offset), ("matches", matches)):
+            if number is not None:
+                params[key] = number
+        result = await self._conversation_request("_conversation/search", params)
+        if (
+            not isinstance(result, Mapping)
+            or not isinstance(result.get("conversations"), list)
+            or type(result.get("total")) is not int
+        ):
+            raise RuntimeError("Invalid _conversation/search response from kodelet acp")
+        return cast(ConversationSearchResults, dict(result))
+
+    async def searchConversations(self, *args: Any, **kwargs: Any) -> ConversationSearchResults:
+        """CamelCase alias for :meth:`search_conversations`."""
+
+        return await self.search_conversations(*args, **kwargs)
+
+    async def get_conversation(
+        self,
+        conversation_id: str,
+        *,
+        format: ConversationFormat = "markdown",
+        truncate_tool_results: bool = False,
+    ) -> Conversation:
+        """Read a saved conversation's metadata and transcript.
+
+        Each call runs a short-lived ``kodelet acp`` that never selects a runner.
+
+        :param conversation_id: Conversation to read.
+        :param format: ``markdown`` renders the transcript, including tool calls
+            and results, after a metadata header, like
+            ``kodelet conversation show --format markdown``; ``messages`` lists
+            display messages as role and content.
+        :param truncate_tool_results: Shorten verbose tool results in Markdown.
+        :raises ConversationNotFoundError: The daemon has no such conversation.
+        """
+
+        conversation_id = conversation_id.strip() if isinstance(conversation_id, str) else ""
+        if not conversation_id:
+            raise ValueError("conversation_id must be a non-empty conversation ID")
+        if format not in ("markdown", "messages"):
+            raise ValueError("format must be markdown or messages")
+        params: dict[str, Any] = {"conversationId": conversation_id, "format": format}
+        if truncate_tool_results:
+            params["truncateToolResults"] = True
+        result = await self._conversation_request("_conversation/get", params)
+        transcript = result.get(format) if isinstance(result, Mapping) else None
+        has_transcript = (
+            isinstance(transcript, str) and transcript != ""
+            if format == "markdown"
+            else isinstance(transcript, list)
+        )
+        if (
+            not isinstance(result, Mapping)
+            or result.get("id") != conversation_id
+            or not has_transcript
+        ):
+            raise RuntimeError("Invalid _conversation/get response from kodelet acp")
+        return cast(Conversation, dict(result))
+
+    async def getConversation(self, *args: Any, **kwargs: Any) -> Conversation:
+        """CamelCase alias for :meth:`get_conversation`."""
+
+        return await self.get_conversation(*args, **kwargs)
+
+    async def _conversation_request(self, method: str, params: Mapping[str, Any]) -> Any:
+        # Like create_session, cleanup interrupted by cancellation stays owned
+        # by this client until close() confirms it.
+        rpc: ACPRPCClient | None = None
+        try:
+            process = await self._spawn_process(
+                ["acp", *self._server_args],
+                {"cwd": os.getcwd(), "env": _clean_env(self._base_env()), "stdio": ["pipe"] * 3},
+            )
+            rpc = ACPRPCClient(process)
+            self._rpcs.add(rpc)
+            await rpc.initialize()
+            return await rpc.conversation_request(method, params)
+        finally:
+            if rpc is not None:
+                await rpc.close()
+                self._rpcs.discard(rpc)
 
     async def close(self) -> None:
         """Close all sessions owned by this client."""

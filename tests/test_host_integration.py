@@ -328,6 +328,7 @@ ext.run_sync()
         assert updates[0]["content"]["text"] == f"Extension: proof\n\n{settings['visible']}"
         assert settings["hidden"] not in json.dumps(response.events)
         assert settings["visible"] not in response.content
+        histories: dict[str, str] = {}
         for format_name in ("text", "markdown", "json", "raw"):
             history = await cli(
                 "--server",
@@ -339,12 +340,33 @@ ext.run_sync()
                 format_name,
             )
             (tmp_path / f"history-{format_name}.txt").write_text(history)
+            histories[format_name] = history
             assert settings["visible"] in history
             assert (settings["hidden"] in history) == (format_name == "raw")
         print(
             "PASS: YAML -> session.start/Pydantic -> tool; tool-only turn.end; "
             "both follow-up hooks; ACP attribution; hidden/visible history"
         )
+
+        # The saved conversation is searchable and readable through ACP, matching the CLI.
+        found: list[dict[str, Any]] = []
+        for _ in range(50):
+            results = await client.search_conversations('"Exercise the extension"', matches=1)
+            found = [dict(item) for item in results["conversations"] if item["id"] == session.id]
+            if found:
+                break
+            await asyncio.sleep(0.2)
+        assert found, ("search never returned the saved conversation", results)
+        assert found[0]["matches"] == [
+            {"entryIndex": 0, "role": "user", "kind": "text", "snippet": "**Exercise the extension**"}
+        ]
+        saved = await client.get_conversation(session.id)
+        assert saved.get("markdown") == histories["markdown"], "ACP and CLI markdown differ"
+        messages = (await client.get_conversation(session.id, format="messages")).get("messages")
+        assert messages and messages[0] == {"role": "user", "content": "Exercise the extension"}
+        with pytest.raises(kodelet_sdk.ConversationNotFoundError):
+            await client.get_conversation(f"missing-{uuid4().hex}")
+        print("PASS: ACP conversation search + get match the saved transcript and CLI markdown")
 
         # Restart both ACP and the daemon: deduplication must come from saved state.
         conversation_id = session.id

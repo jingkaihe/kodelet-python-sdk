@@ -13,12 +13,14 @@ from .transport import ACP_MESSAGE_LIMIT
 from .types import (
     AgentRunError,
     AgentUIHandlers,
+    ConversationNotFoundError,
     SessionSteeringOutcome,
     SessionSteerResult,
     SpawnedProcess,
 )
 
 ACP_PROTOCOL_VERSION = 1
+RESOURCE_NOT_FOUND = -32002
 
 
 class RPCError(RuntimeError):
@@ -50,6 +52,7 @@ class ACPRPCClient:
         self._steering_supported = False
         self._extensions_supported = False
         self._hierarchy_supported = False
+        self._conversations_supported = False
         self._extension_relay = (
             SessionExtensionRelay(extensions, self.request, ui) if extensions else None
         )
@@ -90,6 +93,12 @@ class ACPRPCClient:
             isinstance(hierarchy, Mapping)
             and type(hierarchy.get("version")) is int
             and hierarchy["version"] == 1
+        )
+        conversations = metadata.get("conversations") if isinstance(metadata, Mapping) else None
+        self._conversations_supported = (
+            isinstance(conversations, Mapping)
+            and type(conversations.get("version")) is int
+            and conversations["version"] == 1
         )
         if self._extension_relay is not None and not self._extensions_supported:
             raise RuntimeError(
@@ -168,6 +177,26 @@ class ACPRPCClient:
         if isinstance(reason, str):
             response["reason"] = reason
         return response
+
+    async def conversation_request(self, method: str, params: Mapping[str, Any]) -> Any:
+        """Send a session-less ``_conversation/*`` request.
+
+        A ``conversationId`` param maps a missing-resource error to
+        :class:`ConversationNotFoundError`.
+        """
+
+        if not self._conversations_supported:
+            raise RuntimeError(
+                "kodelet acp does not support conversation methods (conversations version 1); "
+                "update Kodelet and the daemon"
+            )
+        try:
+            return await self.request(method, dict(params))
+        except RPCError as exc:
+            conversation_id = params.get("conversationId")
+            if exc.code == RESOURCE_NOT_FOUND and isinstance(conversation_id, str):
+                raise ConversationNotFoundError(conversation_id) from exc
+            raise
 
     def cancel_session(self, session_id: str) -> None:
         self.notify("session/cancel", {"sessionId": session_id})
