@@ -357,9 +357,12 @@ ext.run_sync()
                 break
             await asyncio.sleep(0.2)
         assert found, ("search never returned the saved conversation", results)
-        assert found[0]["matches"] == [
-            {"entryIndex": 0, "role": "user", "kind": "text", "snippet": "**Exercise the extension**"}
-        ]
+        assert found[0]["matches"] == [{
+            "entryIndex": 0,
+            "role": "user",
+            "kind": "text",
+            "snippet": "**Exercise the extension**",
+        }]
         saved = await client.get_conversation(session.id)
         assert saved.get("markdown") == histories["markdown"], "ACP and CLI markdown differ"
         messages = (await client.get_conversation(session.id, format="messages")).get("messages")
