@@ -16,6 +16,7 @@ from .types import (
     ClientOptions,
     Conversation,
     ConversationFormat,
+    ConversationQueryResult,
     ConversationSearchResults,
     CreateSessionOptions,
     Profile,
@@ -207,6 +208,52 @@ class Client:
         """CamelCase alias for :meth:`search_conversations`."""
 
         return await self.search_conversations(*args, **kwargs)
+
+    async def query_conversations(
+        self,
+        sql: str,
+        *,
+        max_rows: int | None = None,
+        max_cell_chars: int | None = None,
+    ) -> ConversationQueryResult:
+        """Run one read-only SQL statement against the conversation event log.
+
+        The statement is a single SQLite ``SELECT``, ``WITH``, or ``VALUES``
+        over the daemon's event log, which has the tables ``conversations``,
+        ``events``, and ``events_fts`` (FTS5 over ``events.content``); see
+        ``kodelet conversation query --help``. Each call runs a short-lived
+        ``kodelet acp`` that never selects a runner.
+
+        :param sql: One read-only SQL statement.
+        :param max_rows: Maximum number of rows, 1-1000; defaults to 100.
+        :param max_cell_chars: Maximum characters per text value, 1-100000;
+            defaults to 4000. Cut text ends with ``"… [+N chars]"``.
+        :raises kodelet_sdk.agent.RPCError: The daemon rejected the query, such
+            as for a syntax error; the message explains why.
+        :raises RuntimeError: ``kodelet acp`` does not advertise
+            ``_meta.conversations.query``.
+        """
+
+        sql = sql.strip() if isinstance(sql, str) else ""
+        if not sql:
+            raise ValueError("sql must be a non-empty query")
+        params: dict[str, Any] = {"sql": sql}
+        for key, number in (("maxRows", max_rows), ("maxCellChars", max_cell_chars)):
+            if number is not None:
+                params[key] = number
+        result = await self._conversation_request("_conversation/query", params)
+        if (
+            not isinstance(result, Mapping)
+            or not isinstance(result.get("columns"), list)
+            or not isinstance(result.get("rows"), list)
+        ):
+            raise RuntimeError("Invalid _conversation/query response from kodelet acp")
+        return cast(ConversationQueryResult, dict(result))
+
+    async def queryConversations(self, *args: Any, **kwargs: Any) -> ConversationQueryResult:
+        """CamelCase alias for :meth:`query_conversations`."""
+
+        return await self.query_conversations(*args, **kwargs)
 
     async def get_conversation(
         self,

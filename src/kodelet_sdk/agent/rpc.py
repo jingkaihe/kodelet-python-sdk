@@ -53,6 +53,7 @@ class ACPRPCClient:
         self._extensions_supported = False
         self._hierarchy_supported = False
         self._conversations_supported = False
+        self._conversation_query_supported = False
         self._extension_relay = (
             SessionExtensionRelay(extensions, self.request, ui) if extensions else None
         )
@@ -99,6 +100,13 @@ class ACPRPCClient:
             isinstance(conversations, Mapping)
             and type(conversations.get("version")) is int
             and conversations["version"] == 1
+        )
+        # SDKs require conversations version 1 exactly, so methods added later
+        # are advertised as flags: query marks _conversation/query.
+        self._conversation_query_supported = (
+            self._conversations_supported
+            and isinstance(conversations, Mapping)
+            and conversations.get("query") is True
         )
         if self._extension_relay is not None and not self._extensions_supported:
             raise RuntimeError(
@@ -189,6 +197,11 @@ class ACPRPCClient:
             raise RuntimeError(
                 "kodelet acp does not support conversation methods (conversations version 1); "
                 "update Kodelet and the daemon"
+            )
+        if method == "_conversation/query" and not self._conversation_query_supported:
+            raise RuntimeError(
+                "kodelet acp does not support conversation queries "
+                "(_meta.conversations.query); update Kodelet and the daemon"
             )
         try:
             return await self.request(method, dict(params))

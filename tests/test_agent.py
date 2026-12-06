@@ -27,7 +27,7 @@ from kodelet_sdk import (
     ToolContext,
     ToolUpdateData,
 )
-from kodelet_sdk.agent import SpawnedProcess, SpawnOptions
+from kodelet_sdk.agent import RPCError, SpawnedProcess, SpawnOptions
 from kodelet_sdk.agent.rpc import ACPRPCClient
 
 _DEFAULT_RESPONSE = object()
@@ -45,6 +45,7 @@ class FakeACPProcess(SpawnedProcess):
         extension_version: Any = None,
         hierarchy_version: Any = None,
         conversations_version: Any = None,
+        conversations_query: Any = None,
         on_conversation: Callable[[Mapping[str, Any], FakeACPProcess], None] | None = None,
     ) -> None:
         self.stdout = _QueueLineReader()
@@ -62,6 +63,7 @@ class FakeACPProcess(SpawnedProcess):
         self._extension_version = extension_version
         self._hierarchy_version = hierarchy_version
         self._conversations_version = conversations_version
+        self._conversations_query = conversations_query
         self._on_conversation = on_conversation
         self._server_id = 0
         self._server_pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
@@ -200,8 +202,11 @@ class FakeACPProcess(SpawnedProcess):
                            if self._extension_version is not None else {}),
                         **({"conversationHierarchy": {"version": self._hierarchy_version}}
                            if self._hierarchy_version is not None else {}),
-                        **({"conversations": {"version": self._conversations_version}}
-                           if self._conversations_version is not None else {}),
+                        **({"conversations": {
+                            "version": self._conversations_version,
+                            **({"query": self._conversations_query}
+                               if self._conversations_query is not None else {}),
+                        }} if self._conversations_version is not None else {}),
                     },
                 },
             )
@@ -321,6 +326,7 @@ def test_agent_package_preserves_public_reexports() -> None:
     assert agent.ConversationNotFoundError is ConversationNotFoundError
     assert kodelet_sdk.Conversation is agent.Conversation
     assert kodelet_sdk.ConversationSearchResults is agent.ConversationSearchResults
+    assert kodelet_sdk.ConversationQueryResult is agent.ConversationQueryResult
     assert client_module.Client is Client
 
 
@@ -2039,6 +2045,68 @@ async def test_conversation_methods_require_capability_and_the_requested_transcr
 
     with pytest.raises(RuntimeError, match="Invalid _conversation/get response"):
         await Client(spawn=markdown_only).get_conversation("conv-9", format="messages")
+    # Version 1 without the query flag predates queries, so they are never sent.
+    with pytest.raises(RuntimeError, match=r"_meta\.conversations\.query"):
+        await Client(spawn=markdown_only).query_conversations("SELECT 1")
+
+
+@pytest.mark.asyncio
+async def test_conversation_query_sends_read_only_sql_and_returns_rows() -> None:
+    calls: list[list[str]] = []
+    processes: list[FakeACPProcess] = []
+    result = {
+        "columns": ["conversation_id", "entry_index", "content"],
+        "rows": [["conv-1", 6, "region: eu-central-1"], ["conv-2", "9007199254740993", None]],
+        "truncated": True,
+        "truncatedCells": 1,
+        "indexPending": 2,
+        "elapsedMs": 4,
+    }
+
+    def respond(request: Mapping[str, Any], process: FakeACPProcess) -> None:
+        if request["params"]["sql"] == "SELECT nope":
+            process._respond_error(request["id"], "no such column: nope", code=-32602)
+        else:
+            process._respond(request["id"], result)
+
+    def spawn(_command: str, args: Sequence[str], _options: SpawnOptions) -> FakeACPProcess:
+        calls.append(list(args))
+        process = FakeACPProcess(
+            conversations_version=1,
+            conversations_query=True,
+            on_conversation=respond,
+        )
+        processes.append(process)
+        return process
+
+    client = Client(spawn=spawn, server="http://daemon", runner="runner-one")
+    rows = await client.query_conversations(
+        " SELECT conversation_id, entry_index, content FROM events ",
+        max_rows=2,
+        max_cell_chars=50,
+    )
+    assert rows == result
+    with pytest.raises(RPCError, match="no such column: nope") as rejected:
+        await client.queryConversations("SELECT nope")
+    assert rejected.value.code == -32602
+    with pytest.raises(ValueError, match="non-empty query"):
+        await client.query_conversations("  ")
+
+    assert calls == [["acp", "--server", "http://daemon"]] * 2, "queries never select a runner"
+    assert [
+        request["params"]
+        for process in processes
+        for request in process.requests
+        if request["method"] == "_conversation/query"
+    ] == [
+        {
+            "sql": "SELECT conversation_id, entry_index, content FROM events",
+            "maxRows": 2,
+            "maxCellChars": 50,
+        },
+        {"sql": "SELECT nope"},
+    ]
+    assert not client._rpcs, "each query closes its ACP process, including on RPC error"
 
 
 @pytest.mark.asyncio

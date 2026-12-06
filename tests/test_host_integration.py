@@ -20,6 +20,7 @@ import pytest
 
 import kodelet_sdk
 from kodelet_sdk import Client, ExecutionOptions
+from kodelet_sdk.agent import RPCError
 
 
 @pytest.mark.skipif(not os.getenv("KODELET_TEST_BINARY"), reason="set KODELET_TEST_BINARY")
@@ -370,6 +371,32 @@ ext.run_sync()
         with pytest.raises(kodelet_sdk.ConversationNotFoundError):
             await client.get_conversation(f"missing-{uuid4().hex}")
         print("PASS: ACP conversation search + get match the saved transcript and CLI markdown")
+
+        # The event log answers read-only SQL over the same conversation, matching the CLI.
+        sql = (
+            "SELECT entry_index, role, kind, content FROM events "
+            f"WHERE conversation_id = '{session.id}' ORDER BY entry_index LIMIT 1"
+        )
+        queried = await client.query_conversations(sql)
+        for _ in range(50):
+            if queried["rows"]:
+                break
+            await asyncio.sleep(0.2)
+            queried = await client.query_conversations(sql)
+        assert queried["columns"] == ["entry_index", "role", "kind", "content"]
+        assert queried["rows"] == [[0, "user", "text", "Exercise the extension"]], queried
+        cli_query = await cli(
+            "--server",
+            connection["url"],
+            "conversation",
+            "query",
+            "--json",
+            sql,
+        )
+        assert json.loads(cli_query)["rows"] == queried["rows"], "ACP and CLI query rows differ"
+        with pytest.raises(RPCError, match="no such column"):
+            await client.query_conversations("SELECT nope FROM events")
+        print("PASS: ACP conversation query reads the saved event log like the CLI")
 
         # Restart both ACP and the daemon: deduplication must come from saved state.
         conversation_id = session.id

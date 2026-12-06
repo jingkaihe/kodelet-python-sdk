@@ -183,7 +183,7 @@ response = await run_task
 
 Steering requires host support. `injected` means guidance was queued, not necessarily consumed. If the turn has just ended, the result is `promptRequired`; steering never starts a new turn automatically.
 
-### Searching and reading conversations
+### Searching, reading, and querying conversations
 
 Search saved conversations and read a transcript without a session or shelling out to `kodelet conversation`:
 
@@ -201,6 +201,19 @@ print(conversation["markdown"])
 ```
 
 Search follows `kodelet conversation search`, most relevant first: bare words match as prefixes, `"quoted text"` matches an exact phrase, and all terms must appear in the same message. `cwd` and `runner_id` filter results; `limit` (1-100, default 10) and `offset` page through them; and `matches` (1-10, default 3) sets the highlighted excerpts per conversation, with matched terms wrapped in `**`. `total` counts every match, and a nonzero `searchPending` means the index is still catching up. `get_conversation()` returns `markdown` by default, the transcript with tool calls and results after a metadata header, as `kodelet conversation show --format markdown` prints it; `format="messages"` returns role and content `messages` instead, and `truncate_tool_results=True` shortens verbose tool results in Markdown. Each call runs a short-lived `kodelet acp` that never selects a runner and requires a Kodelet release with ACP conversation methods.
+
+`client.query_conversations(sql, max_rows=..., max_cell_chars=...)` runs one read-only SQL statement (`SELECT`, `WITH`, or `VALUES`) against the daemon's conversation event log, whose tables are listed by `kodelet conversation query --help`:
+
+```python
+result = await client.query_conversations(
+    "SELECT conversation_id, entry_index, content FROM events WHERE kind = 'tool-result' AND is_error",
+    max_rows=10,
+)
+for row in result["rows"]:
+    print(dict(zip(result["columns"], row)))
+```
+
+`max_rows` is 1-1000 (default 100) and `max_cell_chars` 1-100000 (default 4000); cut text ends with `… [+N chars]`, and integers beyond ±(2^53-1) arrive as decimal strings. `truncated`, `truncatedCells`, and `indexPending` report rows left out, values cut, and conversations not yet indexed. A rejected query, such as a syntax error, raises `kodelet_sdk.agent.RPCError` with the reason. Queries require Kodelet 0.8.41-beta or newer.
 
 ## Extension registration
 
