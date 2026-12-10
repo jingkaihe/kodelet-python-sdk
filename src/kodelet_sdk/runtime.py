@@ -482,7 +482,7 @@ async def _dispatch(host: Extension, request: Mapping[str, Any]) -> Any:
     if not isinstance(params, Mapping):
         params = {}
     if method == "extension.initialize":
-        return host.initialize(params)
+        return await host.initialize(params)
     if method == "extension.tool.execute":
         return await host.execute_tool(params)
     if method == "extension.command.execute":

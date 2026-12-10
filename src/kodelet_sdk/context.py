@@ -10,6 +10,7 @@ import sys
 import weakref
 from builtins import list as list_type
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, NotRequired, Protocol, Required, TypeAlias, TypedDict, cast
@@ -1551,7 +1552,9 @@ class SharedContext:
         context = context or {}
         extension = _extension_info(init)
         config = extension.get("config")
-        self.config: Mapping[str, Any] = config if isinstance(config, Mapping) else {}
+        self.config: Mapping[str, Any] = (
+            deepcopy(dict(config)) if isinstance(config, Mapping) else {}
+        )
         cwd = Path(str(context.get("cwd") or extension.get("cwd") or os.getcwd())).resolve(
             strict=False
         )

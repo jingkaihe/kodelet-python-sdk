@@ -17,7 +17,7 @@ class ExecutionOptions(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True, alias_generator=to_camel,
                               populate_by_name=True)
-    provider: Literal["openai", "anthropic"] | None = None
+    provider: Literal["openai", "anthropic", "google"] | None = None
     model: str | None = Field(default=None, min_length=1)
     weak_model: str | None = Field(default=None, min_length=1)
     max_tokens: int | None = Field(default=None, gt=0)
@@ -54,7 +54,7 @@ class ExtensionProfileOptions(BaseModel):
     model_config = ConfigDict(extra="allow", strict=True, allow_inf_nan=False)
 
     __pydantic_extra__: dict[str, JsonValue] = Field(init=False)
-    provider: Literal["openai", "anthropic"]
+    provider: Literal["openai", "anthropic", "google"]
     model: str
 
     @field_validator("model")

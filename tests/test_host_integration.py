@@ -82,14 +82,25 @@ def configure(event, ctx):
     settings = Settings.model_validate(ctx.config)
 
 
-@ext.tool("configured_value", description="Read initialized extension settings")
-def configured_value(_input, ctx):
-    assert settings.marker == ctx.config["marker"]
-    content = {
-        "marker": settings.marker,
-        "nested": settings.nested,
-    }
-    return {"content": json.dumps(content)}
+@ext.on_initialize
+def register_from_config(params):
+    config = params.get("extension", {}).get("config", {})
+    if config.get("marker"):
+        @ext.tool("configured_value", description="Read initialized extension settings")
+        def configured_value(_input, ctx):
+            assert settings.marker == ctx.config["marker"]
+            content = {
+                "marker": settings.marker,
+                "nested": settings.nested,
+            }
+            return {"content": json.dumps(content)}
+    if isinstance(config.get("google_model"), str):
+        ext.register_profile(
+            "proof-google",
+            provider="google",
+            model=config["google_model"],
+            hidden=True,
+        )
 
 
 @ext.on("turn.end")
@@ -126,6 +137,8 @@ ext.run_sync()
     )
     extension.chmod(0o700)
     requests: list[dict[str, Any]] = []
+    hold_started = asyncio.Event()
+    release_hold = asyncio.Event()
 
     def user_texts(request: dict[str, Any]) -> list[str]:
         return [
@@ -147,6 +160,9 @@ ext.run_sync()
             if streaming:
                 requests.append(request)
                 (tmp_path / "model-requests.json").write_text(json.dumps(requests, indent=2))
+                if any("HOLD_FOR_STOP" in text for text in user_texts(request)):
+                    hold_started.set()
+                    await release_hold.wait()
             message: dict[str, Any] = {"role": "assistant", "content": "fixture answer"}
             finish = "stop"
             if streaming and len(requests) == 1:
@@ -203,6 +219,7 @@ ext.run_sync()
         "hidden": uuid4().hex,
         "visible": uuid4().hex,
         "revision": 1,
+        "google_model": "gemini-3.8-flash",
         "nested": {
             "enabled": False,
             "ratio": 0.5,
@@ -398,6 +415,34 @@ ext.run_sync()
             await client.query_conversations("SELECT nope FROM events")
         print("PASS: ACP conversation query reads the saved event log like the CLI")
 
+        # Status reflects the finished conversation, and stop cancels an in-flight turn.
+        idle_status = await client.get_conversation_status(session.id)
+        assert idle_status["id"] == session.id
+        assert idle_status["running"] is False
+        assert idle_status["messageCount"] >= 2
+        assert idle_status["usage"]["inputTokens"] > 0
+        with pytest.raises(kodelet_sdk.ConversationNotFoundError):
+            await client.get_conversation_status(f"missing-{uuid4().hex}")
+
+        held_run = asyncio.create_task(session.run_and_wait("HOLD_FOR_STOP"))
+        await asyncio.wait_for(hold_started.wait(), 15)
+        running_status = await client.get_conversation_status(session.id)
+        assert running_status["running"] is True
+        latest = running_status.get("latestTurn")
+        assert latest is not None and latest["status"] in ("accepted", "running")
+        await client.stop_conversation(session.id, turn_id=latest["id"])
+        for _ in range(50):
+            stopped_status = await client.get_conversation_status(session.id)
+            if not stopped_status["running"]:
+                break
+            await asyncio.sleep(0.1)
+        assert stopped_status["running"] is False
+        stopped_turn = stopped_status.get("latestTurn")
+        assert stopped_turn is not None and stopped_turn["status"] == "cancelled"
+        release_hold.set()
+        await asyncio.wait_for(held_run, 15)
+        print("PASS: ACP conversation status + stop observe and cancel a running turn")
+
         # Restart both ACP and the daemon: deduplication must come from saved state.
         conversation_id = session.id
         await client.close()
@@ -420,7 +465,7 @@ ext.run_sync()
             session.run_and_wait("Resume without duplicate notifications"),
             30,
         )
-        assert len(requests) == 4, "persisted revisions must suppress both duplicate follow-ups"
+        assert len(requests) == 5, "persisted revisions must suppress both duplicate follow-ups"
         for text in (settings["hidden"], settings["visible"]):
             assert user_texts(requests[-1]).count(text) == 1
         print("PASS: daemon restart + saved resume suppress duplicate revisions (one model call)")
@@ -429,9 +474,9 @@ ext.run_sync()
         settings.update(hidden=uuid4().hex, visible=uuid4().hex, revision=2)
         config_path.write_text(json.dumps(config))
         await asyncio.wait_for(session.run_and_wait("/reload"), 30)
-        assert len(requests) == 4, "resource reload must not call the model"
+        assert len(requests) == 5, "resource reload must not call the model"
         await asyncio.wait_for(session.run_and_wait("Consume the revised notifications"), 30)
-        assert len(requests) == 7, "higher revisions must trigger both continuations"
+        assert len(requests) == 8, "higher revisions must trigger both continuations"
         for text in (settings["hidden"], settings["visible"]):
             assert user_texts(requests[-1]).count(text) == 1
         recorded = [json.loads(line) for line in receipts.read_text().splitlines()]

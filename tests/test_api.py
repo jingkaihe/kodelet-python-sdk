@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from pathlib import Path
 from types import CoroutineType
-from typing import TYPE_CHECKING, Any, assert_type
+from typing import TYPE_CHECKING, Any, assert_type, cast
 
 import pytest
 
@@ -28,6 +28,7 @@ from kodelet_sdk import (
     Extension,
     FollowUp,
     HostRPCError,
+    InitializeParams,
     Jinja2,
     JSONSchema,
     Pydantic,
@@ -79,7 +80,7 @@ async def test_agent_finished_event() -> None:
         received.append(dict(event))
 
     harness = await create_test_harness(ext)
-    init = harness.initialize({"extension": {"id": "cleanup", "cwd": os.getcwd()}})
+    init = await harness.initialize({"extension": {"id": "cleanup", "cwd": os.getcwd()}})
     assert init["subscriptions"] == [{"event": event_name, "priority": 0}]
     result = await harness.handle_event(
         {
@@ -93,8 +94,9 @@ async def test_agent_finished_event() -> None:
     assert received == [{"id": "finished-1", "event": event_name, **payload}]
 
 
-def test_empty_extension_registration_shape() -> None:
-    assert Extension(name="empty", version="1.0.0").initialize({}) == {
+@pytest.mark.asyncio
+async def test_empty_extension_registration_shape() -> None:
+    assert await Extension(name="empty", version="1.0.0").initialize({}) == {
         "name": "empty",
         "version": "1.0.0",
         "tools": [],
@@ -104,7 +106,8 @@ def test_empty_extension_registration_shape() -> None:
     }
 
 
-def test_remote_profile_manifest_roundtrip_and_snapshot_isolation() -> None:
+@pytest.mark.asyncio
+async def test_remote_profile_manifest_roundtrip_and_snapshot_isolation() -> None:
     ext = Extension(name="code-search")
     options: dict[str, Any] = {
         "provider": "openai",
@@ -140,7 +143,7 @@ def test_remote_profile_manifest_roundtrip_and_snapshot_isolation() -> None:
         model="gpt-5.6-luna",
     )
     params = {"capabilities": {"profiles": {"remote": True}}}
-    manifest = ext.initialize(params)
+    manifest = await ext.initialize(params)
     expected = [
         {
             "name": "search",
@@ -186,14 +189,15 @@ def test_remote_profile_manifest_roundtrip_and_snapshot_isolation() -> None:
     manifest["profiles"][1]["options"]["anthropic"]["platform"] = "copilot"
     manifest["profiles"][0]["hidden"] = False
     manifest["profiles"].pop()
-    assert ext.initialize(params)["profiles"] == expected
+    assert (await ext.initialize(params))["profiles"] == expected
 
 
-@pytest.mark.parametrize("provider", ["openai", "anthropic"])
-def test_remote_profiles_preserve_native_profile_json(provider: str) -> None:
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["openai", "anthropic", "google"])
+async def test_remote_profiles_preserve_native_profile_json(provider: str) -> None:
     ext = Extension()
     settings: dict[str, Any] = {
-        "platform": "codex" if provider == "openai" else "copilot",
+        "platform": {"openai": "codex", "anthropic": "copilot", "google": "vertex"}[provider],
         "api_mode": "chat_completions",
         "service_tier": "custom-tier",
         "base_url": "https://provider.invalid",
@@ -220,7 +224,7 @@ def test_remote_profiles_preserve_native_profile_json(provider: str) -> None:
     assert ext.register_profile("search", **arguments) == "search"
     settings["future_setting"]["values"].append("mutated-input")
     params = {"capabilities": {"profiles": {"remote": True}}}
-    manifest = ext.initialize(params)
+    manifest = await ext.initialize(params)
     expected = [{
         "name": "search",
         "options": {
@@ -231,10 +235,10 @@ def test_remote_profiles_preserve_native_profile_json(provider: str) -> None:
     }]
     assert json.loads(json.dumps(manifest))["profiles"] == expected
     manifest["profiles"][0]["options"][provider]["future_setting"]["values"].append("mutated-output")
-    assert ext.initialize(params)["profiles"] == expected
+    assert (await ext.initialize(params))["profiles"] == expected
     arguments[provider] = {}
     ext.register_profile("empty", **arguments)
-    assert ext.initialize(params)["profiles"][1]["options"][provider] == {}
+    assert (await ext.initialize(params))["profiles"][1]["options"][provider] == {}
 
 
 @pytest.mark.parametrize("name", ["", "a/b", "a b", "-search", "_search", ".search",
@@ -258,7 +262,8 @@ def test_remote_profiles_reject_reserved_names(name: str) -> None:
         )
 
 
-def test_remote_profiles_are_independent_of_extension_metadata() -> None:
+@pytest.mark.asyncio
+async def test_remote_profiles_are_independent_of_extension_metadata() -> None:
     ext = Extension()
     profile = ext.register_profile(
         "search",
@@ -267,13 +272,13 @@ def test_remote_profiles_are_independent_of_extension_metadata() -> None:
     )
     assert profile == "search"
     params = {"capabilities": {"profiles": {"remote": True}}}
-    manifest = ext.initialize(params)
+    manifest = await ext.initialize(params)
     for name in ("code-search", "default", "renamed extension"):
         ext.set_metadata(
             name=name,
             version="2",
         )
-        updated = ext.initialize(params)
+        updated = await ext.initialize(params)
         assert updated["name"] == name
         assert updated["version"] == "2"
         assert updated["profiles"] == manifest["profiles"]
@@ -284,11 +289,12 @@ def test_remote_profiles_are_independent_of_extension_metadata() -> None:
             provider="openai",
             model="different",
         )
-    assert ext.initialize(params)["profiles"] == manifest["profiles"]
+    assert (await ext.initialize(params))["profiles"] == manifest["profiles"]
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("name", ["A", "A" + "a" * 127, "0" + "._-" * 42 + "z"])
-def test_remote_profiles_accept_slug_boundaries(name: str) -> None:
+async def test_remote_profiles_accept_slug_boundaries(name: str) -> None:
     ext = Extension()
     assert ext.register_profile(
         name,
@@ -296,7 +302,8 @@ def test_remote_profiles_accept_slug_boundaries(name: str) -> None:
         model="gpt-5.6-luna",
         reasoning_effort="none",
     ) == name
-    assert ext.initialize({"capabilities": {"profiles": {"remote": True}}})["profiles"] == [
+    manifest = await ext.initialize({"capabilities": {"profiles": {"remote": True}}})
+    assert manifest["profiles"] == [
         {
             "name": name,
             "options": {
@@ -309,6 +316,7 @@ def test_remote_profiles_accept_slug_boundaries(name: str) -> None:
     ]
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("options", [
     {"provider": "unknown"}, {"provider": None},
     {"model": ""}, {"model": None}, {"model": " \n"}, {"model": "a\x00b"}, {"model": 123},
@@ -316,7 +324,9 @@ def test_remote_profiles_accept_slug_boundaries(name: str) -> None:
     {"future_setting": object()}, {"openai": {1: "non-string-key"}},
     {"future_setting": {"nested": float("nan")}},
 ])
-def test_remote_profiles_reject_invalid_identity_or_non_json(options: dict[str, Any]) -> None:
+async def test_remote_profiles_reject_invalid_identity_or_non_json(
+    options: dict[str, Any],
+) -> None:
     ext = Extension(name="code-search")
     arguments: dict[str, Any] = {
         "provider": "openai",
@@ -325,7 +335,7 @@ def test_remote_profiles_reject_invalid_identity_or_non_json(options: dict[str, 
     }
     with pytest.raises(ValueError):
         ext.register_profile("search", **arguments)
-    assert "profiles" not in ext.initialize({})
+    assert "profiles" not in await ext.initialize({})
 
 
 @pytest.mark.parametrize("options", [{}, {"provider": "openai"}, {"model": "gpt-5.6-luna"}])
@@ -334,12 +344,13 @@ def test_remote_profiles_require_provider_and_model(options: dict[str, Any]) -> 
         Extension(name="code-search").register_profile("search", **options)
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("capabilities", [
     None, {}, {"profiles": None}, {"profiles": {}}, {"profiles": []},
     {"profiles": {"remote": False}}, {"profiles": {"remote": "true"}},
     {"profiles": {"remote": 1}},
 ])
-def test_remote_profiles_require_explicit_host_support(capabilities: Any) -> None:
+async def test_remote_profiles_require_explicit_host_support(capabilities: Any) -> None:
     params = {} if capabilities is None else {"capabilities": capabilities}
     ext = Extension(name="code-search")
     ext.register_profile(
@@ -348,8 +359,131 @@ def test_remote_profiles_require_explicit_host_support(capabilities: Any) -> Non
         model="gpt-5.6-luna",
     )
     with pytest.raises(RuntimeError, match="update the Kodelet daemon and runner"):
-        ext.initialize(params)
-    assert "profiles" not in Extension(name="ordinary").initialize(params)
+        await ext.initialize(params)
+    assert "profiles" not in await Extension(name="ordinary").initialize(params)
+
+
+@pytest.mark.asyncio
+async def test_on_initialize_registers_tools_and_profiles_from_config() -> None:
+    def entrypoint(ext: Extension) -> None:
+        @ext.tool("status", description="Status")
+        def status(_input: Any, _ctx: ToolContext) -> str:
+            return "ok"
+
+        @ext.on_initialize
+        async def configure(params: InitializeParams) -> None:
+            await asyncio.sleep(0)
+            config = params.get("extension", {}).get("config", {})
+            if config.get("allow_writes") is True:
+                envs = [str(item) for item in config.get("environments", [])]
+                ext.register_tool(
+                    name="deploy",
+                    description="Deploy to one of: " + ", ".join(envs),
+                    input_schema={"type": "object", "properties": {"env": {"type": "string"}}},
+                    execute=lambda data, _ctx: "deployed " + str(data["env"]),
+                )
+            if isinstance(config.get("model"), str):
+                ext.register_profile(
+                    "review",
+                    provider="google",
+                    model=config["model"],
+                    hidden=True,
+                )
+
+    configured = await create_test_harness(entrypoint)
+    init = await configured.initialize({
+        "extension": {
+            "id": "deploy",
+            "config": {
+                "allow_writes": True,
+                "environments": ["staging", "production"],
+                "model": "gemini-3.8-flash",
+            },
+        },
+        "capabilities": {"profiles": {"remote": True}},
+    })
+    assert [(tool["name"], tool["description"]) for tool in init["tools"]] == [
+        ("status", "Status"),
+        ("deploy", "Deploy to one of: staging, production"),
+    ]
+    assert init["profiles"] == [{
+        "name": "review",
+        "options": {"provider": "google", "model": "gemini-3.8-flash"},
+        "hidden": True,
+    }]
+    assert await configured.execute_tool({"name": "deploy", "input": {"env": "staging"}}) == {
+        "content": "deployed staging",
+    }
+
+    unconfigured = await create_test_harness(entrypoint)
+    plain = await unconfigured.initialize()
+    assert [tool["name"] for tool in plain["tools"]] == ["status"]
+    assert "profiles" not in plain
+
+
+@pytest.mark.asyncio
+async def test_on_initialize_runs_once_in_order_and_caches_failure() -> None:
+    calls: list[str] = []
+    first_started = asyncio.Event()
+    gate = asyncio.Event()
+    ext = Extension()
+
+    @ext.on_initialize()
+    async def first(params: InitializeParams) -> None:
+        calls.append("first:" + params.get("extension", {}).get("id", ""))
+        first_started.set()
+        await gate.wait()
+        ext.register_tool(name="late", description="Late", execute=lambda _i, _c: "late")
+
+    def second() -> None:
+        calls.append("second")
+        ext.on_initialize(lambda _p: calls.append("added during init"))
+
+    ext.on_initialize(second)
+    params = {"protocolVersion": "test", "extension": {"id": "ordered"}}
+    pending = [
+        asyncio.create_task(ext.initialize(params)),
+        asyncio.create_task(ext.initialize({"extension": {"id": "concurrent"}})),
+    ]
+    await asyncio.wait_for(first_started.wait(), timeout=2)
+    assert calls == ["first:ordered"]
+    gate.set()
+    results = await asyncio.gather(*pending)
+    assert [[tool["name"] for tool in result["tools"]] for result in results] == [
+        ["late"],
+        ["late"],
+    ]
+    assert [tool["name"] for tool in (await ext.initialize(params))["tools"]] == ["late"]
+    assert calls == ["first:ordered", "second"]
+    with pytest.raises(TypeError, match="on_initialize requires a callable"):
+        ext.on_initialize(cast(Any, None))
+
+    fail_calls = 0
+
+    def failing(failing_ext: Extension) -> None:
+        failing_ext.register_tool(name="noop", description="Noop", execute=lambda _i, _c: "noop")
+
+        @failing_ext.on_initialize
+        def fail(_params: InitializeParams) -> None:
+            nonlocal fail_calls
+            fail_calls += 1
+            raise ValueError("invalid config")
+
+    harness = await create_test_harness(failing)
+    with pytest.raises(ValueError, match="invalid config"):
+        await harness.initialize()
+    with pytest.raises(ValueError, match="invalid config"):
+        await harness.initialize()
+    with pytest.raises(ValueError, match="invalid config"):
+        await harness.execute_tool({"name": "noop", "input": {}})
+    assert fail_calls == 1
+
+    profile_ext = Extension()
+    profile_ext.on_initialize(
+        lambda _p: profile_ext.register_profile("review", provider="openai", model="gpt-5.6-luna")
+    )
+    with pytest.raises(RuntimeError, match="update the Kodelet daemon and runner"):
+        await profile_ext.initialize({"protocolVersion": "test", "extension": {"id": "test"}})
 
 
 def test_reexports_pydantic_and_jinja2() -> None:
@@ -423,12 +557,12 @@ async def test_tool_output_schema_snapshot_and_structured_result() -> None:
     )
     output_schema["properties"]["value"]["type"].append("mutated-input")
     harness = await create_test_harness(ext)
-    tool = harness.initialize()["tools"][0]
+    tool = (await harness.initialize())["tools"][0]
     assert tool["outputSchema"] == expected_schema
     assert tool["group"] == "mcp/server_with_underscores"
     assert tool["short"] == "Return a structured value."
     tool["outputSchema"]["properties"]["value"] = "mutated-output"
-    assert harness.initialize()["tools"][0]["outputSchema"] == expected_schema
+    assert (await harness.initialize())["tools"][0]["outputSchema"] == expected_schema
     assert await harness.execute_tool({"name": "structured", "input": {}}) == expected
 
 
@@ -441,7 +575,7 @@ async def test_structured_results_preserve_json_values(value: Any) -> None:
         return {"content": "summary", "structuredContent": value}
 
     harness = await create_test_harness(ext)
-    tool = harness.initialize()["tools"][0]
+    tool = (await harness.initialize())["tools"][0]
     assert not {"outputSchema", "group", "short"}.intersection(tool)
     assert await harness.execute_tool({"name": "value", "input": {}}) == {
         "content": "summary", "structuredContent": value,
@@ -660,7 +794,7 @@ async def test_registers_tools_commands_events_and_executes_handlers() -> None:
             return {"followUpMessages": ["inspect tests"]}
 
     harness = await create_test_harness(define_extension(entrypoint))
-    init = harness.initialize({"extension": {"id": "weather", "cwd": os.getcwd()}})
+    init = await harness.initialize({"extension": {"id": "weather", "cwd": os.getcwd()}})
 
     assert init["name"] == "weather"
     assert init["version"] == "0.1.0"
@@ -786,6 +920,7 @@ async def test_follow_ups_aggregate_by_priority_and_registration_order(
     assert low == {"text": "visible notification"}
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("shortcut", "expected"),
     [
@@ -796,14 +931,15 @@ async def test_follow_ups_aggregate_by_priority_and_registration_order(
         ("F12", "f12"),
     ],
 )
-def test_normalizes_supported_shortcut_forms(shortcut: str, expected: str) -> None:
+async def test_normalizes_supported_shortcut_forms(shortcut: str, expected: str) -> None:
     ext = Extension()
 
     def handler(_ctx: ShortcutContext) -> None:
         return None
 
     ext.register_shortcut(shortcut, handler=handler)
-    assert ext.initialize({"extension": {"id": "shortcut"}})["shortcuts"] == [{"key": expected}]
+    init = await ext.initialize({"extension": {"id": "shortcut"}})
+    assert init["shortcuts"] == [{"key": expected}]
 
 
 def test_rejects_duplicate_shortcut_registrations() -> None:
@@ -876,7 +1012,7 @@ async def test_shortcut_submit_requires_host_capability() -> None:
         return {"action": "submit", "message": "/refresh"}
 
     harness = await create_test_harness(ext)
-    harness.initialize({"capabilities": {}})
+    await harness.initialize({"capabilities": {}})
 
     with pytest.raises(
         RuntimeError,
@@ -894,7 +1030,7 @@ async def test_shortcut_without_result_remains_supported() -> None:
         return None
 
     harness = await create_test_harness(ext)
-    harness.initialize({"capabilities": {}})
+    await harness.initialize({"capabilities": {}})
 
     assert await harness.execute_shortcut({"key": "ctrl+r"}) is None
 
@@ -927,7 +1063,7 @@ async def test_raw_json_schema_is_preserved_and_input_is_passed_through() -> Non
         return json.dumps(input, sort_keys=True)
 
     harness = await create_test_harness(ext)
-    init = harness.initialize()
+    init = await harness.initialize()
     assert init["tools"][0]["inputSchema"] == raw_schema
 
     unconstrained = {"mode": "not-an-enum-value", "extra": True}
@@ -1015,7 +1151,7 @@ async def test_timeout_merging_preserves_zero() -> None:
         return None
 
     harness = await create_test_harness(ext)
-    init = harness.initialize({"extension": {"id": "timeouts", "cwd": os.getcwd()}})
+    init = await harness.initialize({"extension": {"id": "timeouts", "cwd": os.getcwd()}})
 
     assert init["tools"][0]["timeoutInSec"] == 0
     assert init["commands"][0]["timeoutInSec"] == 0
@@ -1037,7 +1173,9 @@ async def test_tool_update_handler_can_replace_accumulated_snapshot() -> None:
         return {"output": {"content": "[redacted]"}}
 
     harness = await create_test_harness(ext)
-    assert harness.initialize()["subscriptions"] == [{"event": "tool.update", "priority": 0}]
+    assert (await harness.initialize())["subscriptions"] == [
+        {"event": "tool.update", "priority": 0}
+    ]
     result = await harness.handle_event(
         {
             "id": "evt",
@@ -1139,6 +1277,9 @@ def test_handler_contexts_expose_extension_config(init: dict[str, Any] | None) -
         ShortcutContext(init),
     ):
         assert ctx.config == expected
+        if isinstance(ctx.config, dict):
+            cast(dict[str, Any], ctx.config)["mutated"] = True
+    assert ToolContext(init).config == expected
 
 
 @pytest.mark.asyncio
@@ -1279,7 +1420,7 @@ async def test_context_helpers_cover_workspace_storage_process_env_and_ui(
         return "done"
 
     harness = await create_test_harness(ext, fake_rpc)
-    harness.initialize(
+    await harness.initialize(
         {"extension": {"id": "ctx", "cwd": str(workspace), "dataDir": str(data_dir)}}
     )
     result = await harness.execute_command(
@@ -1338,7 +1479,7 @@ async def test_tool_updates_are_ignored_without_host_capability() -> None:
         return "done"
 
     harness = await create_test_harness(ext, FakeRPC())
-    harness.initialize({"capabilities": {}})
+    await harness.initialize({"capabilities": {}})
     assert await harness.execute_tool({"name": "stream", "input": {}}) == {"content": "done"}
     assert requests == []
 
@@ -1359,7 +1500,7 @@ async def test_tool_context_forks_live_conversation_when_supported() -> None:
         return await ctx.fork_conversation()
 
     harness = await create_test_harness(ext, FakeRPC())
-    harness.initialize({"capabilities": {"conversations": {"fork": True}}})
+    await harness.initialize({"capabilities": {"conversations": {"fork": True}}})
 
     assert await harness.execute_tool({"name": "fork", "input": {}}) == {
         "content": "forked-conversation"
@@ -1383,7 +1524,7 @@ async def test_tool_context_requests_named_live_conversation_fork() -> None:
         return await ctx.fork_conversation(name="  Investigate fork naming  ")
 
     harness = await create_test_harness(ext, FakeRPC())
-    harness.initialize({"capabilities": {"conversations": {"fork": True}}})
+    await harness.initialize({"capabilities": {"conversations": {"fork": True}}})
 
     assert await harness.execute_tool({"name": "fork", "input": {}}) == {
         "content": "forked-conversation"
@@ -1415,7 +1556,7 @@ async def test_child_forks_are_explicit_and_ordinary_forks_unchanged() -> None:
         return "done"
 
     harness = await create_test_harness(ext, FakeRPC())
-    harness.initialize({"capabilities": {"conversations": {"fork": True, "hierarchy": True}}})
+    await harness.initialize({"capabilities": {"conversations": {"fork": True, "hierarchy": True}}})
     assert await harness.execute_tool({"name": "fork", "input": {}}) == {"content": "done"}
     assert requests == [
         ("kodelet.conversation.fork", {"name": "reviewer", "asChild": True}),
@@ -1440,7 +1581,9 @@ async def test_child_forks_require_explicit_hierarchy_capability(capability: Any
         return "unsupported"
 
     harness = await create_test_harness(ext, FakeRPC())
-    harness.initialize({"capabilities": {"conversations": {"fork": True, "hierarchy": capability}}})
+    await harness.initialize(
+        {"capabilities": {"conversations": {"fork": True, "hierarchy": capability}}}
+    )
     assert await harness.execute_tool({"name": "fork", "input": {}}) == {"content": "unsupported"}
 
 
@@ -1463,7 +1606,7 @@ async def test_tool_context_rejects_conversation_fork_without_host_capability() 
         return "unsupported"
 
     harness = await create_test_harness(ext)
-    harness.initialize({"capabilities": {}})
+    await harness.initialize({"capabilities": {}})
     assert await harness.execute_tool({"name": "fork", "input": {}}) == {"content": "unsupported"}
 
 
@@ -1483,7 +1626,7 @@ async def test_tool_context_translates_fork_unavailable_host_error() -> None:
         return "unavailable"
 
     harness = await create_test_harness(ext, FakeRPC())
-    harness.initialize({"capabilities": {"conversations": {"fork": True}}})
+    await harness.initialize({"capabilities": {"conversations": {"fork": True}}})
     assert await harness.execute_tool({"name": "fork", "input": {}}) == {"content": "unavailable"}
 
 
@@ -1537,7 +1680,7 @@ async def test_browser_acquisition_preserves_details_and_shares_release(
         return "detached"
 
     harness = await create_test_harness(ext, FakeRPC())
-    harness.initialize({"capabilities": {"browser": {"version": version}}})
+    await harness.initialize({"capabilities": {"browser": {"version": version}}})
     assert await harness.execute_tool({"name": "browse", "input": {}}) == {"content": "detached"}
     assert requests == [
         ("kodelet.browser.acquire", {}),
@@ -1744,7 +1887,7 @@ async def test_background_task_lease_uses_persistent_rpc_and_retries_failed_rele
         return lease.id or "local"
 
     harness = await create_test_harness(ext, FakeRPC())
-    harness.initialize(
+    await harness.initialize(
         {
             "capabilities": {
                 "runtime": {
@@ -1798,7 +1941,7 @@ async def test_background_task_capability_returns_local_noop_and_rejects_unavail
         return local_lease.id or "local"
 
     harness = await create_test_harness(ext, PersistentRPC())
-    harness.initialize({"capabilities": {"runtime": {"backgroundTasks": True}}})
+    await harness.initialize({"capabilities": {"runtime": {"backgroundTasks": True}}})
     assert await harness.execute_tool({"name": "background", "input": {}}) == {"content": "local"}
     assert local_lease is not None
     await local_lease.close()
@@ -1811,7 +1954,7 @@ async def test_background_task_capability_returns_local_noop_and_rejects_unavail
             raise HostRPCError({"code": -32601, "message": "host request method not found"})
 
     legacy_harness = await create_test_harness(ext, LegacyRPC())
-    legacy_harness.initialize({"capabilities": {"runtime": {"backgroundTasks": True}}})
+    await legacy_harness.initialize({"capabilities": {"runtime": {"backgroundTasks": True}}})
     assert await legacy_harness.execute_tool({"name": "background", "input": {}}) == {
         "content": "local"
     }
@@ -1827,7 +1970,7 @@ async def test_background_task_capability_returns_local_noop_and_rejects_unavail
         return "unavailable"
 
     unavailable_harness = await create_test_harness(unavailable)
-    unavailable_harness.initialize({"capabilities": {}})
+    await unavailable_harness.initialize({"capabilities": {}})
     assert await unavailable_harness.execute_tool({"name": "background", "input": {}}) == {
         "content": "unavailable"
     }
@@ -1849,7 +1992,7 @@ async def test_tool_context_preserves_real_fork_host_error() -> None:
         return "failed"
 
     harness = await create_test_harness(ext, FakeRPC())
-    harness.initialize({"capabilities": {"conversations": {"fork": True}}})
+    await harness.initialize({"capabilities": {"conversations": {"fork": True}}})
     assert await harness.execute_tool({"name": "fork", "input": {}}) == {"content": "failed"}
 
 
@@ -1869,7 +2012,7 @@ async def test_workspace_and_storage_paths_cannot_escape(tmp_path: Path) -> None
         return "ok"
 
     harness = await create_test_harness(ext)
-    harness.initialize(
+    await harness.initialize(
         {"extension": {"id": "escape", "cwd": str(workspace), "dataDir": str(data_dir)}}
     )
     assert await harness.execute_tool({"name": "escape", "input": {}}) == {"content": "ok"}

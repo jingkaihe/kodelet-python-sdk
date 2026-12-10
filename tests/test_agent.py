@@ -327,6 +327,10 @@ def test_agent_package_preserves_public_reexports() -> None:
     assert kodelet_sdk.Conversation is agent.Conversation
     assert kodelet_sdk.ConversationSearchResults is agent.ConversationSearchResults
     assert kodelet_sdk.ConversationQueryResult is agent.ConversationQueryResult
+    assert kodelet_sdk.ConversationStatus is agent.ConversationStatus
+    assert kodelet_sdk.ConversationTurn is agent.ConversationTurn
+    assert kodelet_sdk.ConversationTurnStatus is agent.ConversationTurnStatus
+    assert kodelet_sdk.ConversationUsage is agent.ConversationUsage
     assert client_module.Client is Client
 
 
@@ -390,7 +394,7 @@ async def test_registered_profile_name_reaches_acp_without_expanding_model_optio
 ) -> None:
     ext = Extension()
     profile = ext.register_profile(**registration)
-    manifest = ext.initialize({"capabilities": {"profiles": {"remote": True}}})
+    manifest = await ext.initialize({"capabilities": {"profiles": {"remote": True}}})
     assert profile == registration["name"]
     assert profile == manifest["profiles"][0]["name"]
     calls: list[list[str]] = []
@@ -1220,9 +1224,9 @@ async def test_inline_ui_overrides_only_provided_capabilities_and_forwards_the_r
     initialized: list[Mapping[str, Any]] = []
 
     class ObservedExtension(Extension):
-        def initialize(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        async def initialize(self, params: Mapping[str, Any]) -> dict[str, Any]:
             initialized.append(params)
-            return super().initialize(params)
+            return await super().initialize(params)
 
     ext = ObservedExtension()
 
@@ -1253,6 +1257,76 @@ async def test_inline_ui_overrides_only_provided_capabilities_and_forwards_the_r
         assert frame["message"]["parentId"] == "ui-parent"
         await process.respond_to_host(frame, {"status": "submitted", "value": "runner"})
         assert (await calling)["result"] == {"content": "runner"}
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_inline_extension_on_initialize_is_isolated_per_run() -> None:
+    def entrypoint(ext: Extension) -> None:
+        ext.set_metadata(name="dynamic")
+
+        @ext.on_initialize
+        async def configure(params: Mapping[str, Any]) -> None:
+            config = params.get("extension", {}).get("config", {})
+            tool_name = str(config.get("tool", "default_tool"))
+            ext.register_tool(
+                name=tool_name,
+                description=f"Run {tool_name}",
+                execute=lambda _input, _ctx, name=tool_name: f"ran:{name}",
+            )
+
+    shared = Extension(name="shared")
+    shared_runs = 0
+
+    @shared.on_initialize
+    def configure_shared(_params: Mapping[str, Any]) -> None:
+        nonlocal shared_runs
+        shared_runs += 1
+        shared.register_tool(
+            name="shared_tool",
+            description="Shared tool",
+            execute=lambda _input, _ctx: "shared-ok",
+        )
+
+    process = FakeACPProcess(extension_version=1)
+    client = Client(spawn=lambda _command, _args, _options: process)
+    try:
+        await client.create_session(extensions=[entrypoint, shared])
+        first = await process.extension_call(
+            "extension.initialize",
+            {"extension": {"id": "inline-1", "config": {"tool": "alpha"}}},
+            run_id="run-1",
+        )
+        second = await process.extension_call(
+            "extension.initialize",
+            {"extension": {"id": "inline-1", "config": {"tool": "beta"}}},
+            run_id="run-2",
+        )
+        assert [tool["name"] for tool in first["result"]["tools"]] == ["alpha"]
+        assert [tool["name"] for tool in second["result"]["tools"]] == ["beta"]
+        assert (
+            await process.extension_call(
+                "extension.tool.execute",
+                {"name": "beta", "input": {}},
+                run_id="run-2",
+            )
+        )["result"] == {"content": "ran:beta"}
+        shared_first = await process.extension_call(
+            "extension.initialize",
+            {"extension": {"id": "inline-2"}},
+            run_id="run-1",
+            extension_id="inline-2",
+        )
+        shared_second = await process.extension_call(
+            "extension.initialize",
+            {"extension": {"id": "inline-2"}},
+            run_id="run-2",
+            extension_id="inline-2",
+        )
+        assert [tool["name"] for tool in shared_first["result"]["tools"]] == ["shared_tool"]
+        assert [tool["name"] for tool in shared_second["result"]["tools"]] == ["shared_tool"]
+        assert shared_runs == 1
     finally:
         await client.close()
 
@@ -2028,12 +2102,74 @@ async def test_conversation_search_and_get_use_short_lived_acp_without_runner() 
 
 
 @pytest.mark.asyncio
+async def test_conversation_status_and_stop_use_short_lived_acp_without_runner() -> None:
+    calls: list[list[str]] = []
+    processes: list[FakeACPProcess] = []
+    stops: list[Mapping[str, Any]] = []
+
+    def respond(request: Mapping[str, Any], process: FakeACPProcess) -> None:
+        method = request["method"]
+        params = request["params"]
+        if method == "_conversation/status":
+            if params["conversationId"] == "conv-9":
+                process._respond(request["id"], {
+                    "id": "conv-9",
+                    "running": True,
+                    "messageCount": 0,
+                    "usage": {"totalCost": 0.5},
+                    "latestTurn": {"id": "turn-1", "status": "running"},
+                })
+            else:
+                process._respond_error(request["id"], "conversation not found", code=-32002)
+        elif method == "_conversation/stop":
+            stops.append(params)
+            process._respond(request["id"], {})
+
+    def spawn(_command: str, args: Sequence[str], _options: SpawnOptions) -> FakeACPProcess:
+        calls.append(list(args))
+        process = FakeACPProcess(conversations_version=1, on_conversation=respond)
+        processes.append(process)
+        return process
+
+    client = Client(spawn=spawn, server="http://daemon", runner="runner-one")
+    status = await client.get_conversation_status(" conv-9 ")
+    assert status["running"] is True
+    assert status["usage"]["totalCost"] == 0.5
+    assert status.get("latestTurn") == {"id": "turn-1", "status": "running"}
+    assert (await client.getConversationStatus("conv-9"))["id"] == "conv-9"
+
+    with pytest.raises(ConversationNotFoundError) as missing:
+        await client.get_conversation_status("gone")
+    assert missing.value.conversation_id == "gone"
+
+    await client.stop_conversation("conv-9", turn_id=" turn-1 ")
+    await client.stopConversation("conv-9")
+    assert stops == [
+        {"conversationId": "conv-9", "turnId": "turn-1"},
+        {"conversationId": "conv-9"},
+    ]
+    assert calls == [["acp", "--server", "http://daemon"]] * 5
+    assert all(process._closed.is_set() for process in processes)
+    assert not client._rpcs, "each call closes its ACP process, including on RPC error"
+
+    with pytest.raises(ValueError, match="non-empty conversation ID"):
+        await client.get_conversation_status(" ")
+    with pytest.raises(ValueError, match="non-empty conversation ID"):
+        await client.stop_conversation(" ")
+    assert len(calls) == 5, "invalid arguments never start kodelet acp"
+
+
+@pytest.mark.asyncio
 async def test_conversation_methods_require_capability_and_the_requested_transcript() -> None:
     def unsupported(_command: str, _args: Sequence[str], _options: SpawnOptions) -> FakeACPProcess:
         return FakeACPProcess()
 
     with pytest.raises(RuntimeError, match="conversations version 1"):
         await Client(spawn=unsupported).search_conversations("fts5")
+    with pytest.raises(RuntimeError, match="conversations version 1"):
+        await Client(spawn=unsupported).get_conversation_status("conv-9")
+    with pytest.raises(RuntimeError, match="conversations version 1"):
+        await Client(spawn=unsupported).stop_conversation("conv-9")
 
     def markdown_only(
         _command: str, _args: Sequence[str], _options: SpawnOptions
@@ -2045,6 +2181,8 @@ async def test_conversation_methods_require_capability_and_the_requested_transcr
 
     with pytest.raises(RuntimeError, match="Invalid _conversation/get response"):
         await Client(spawn=markdown_only).get_conversation("conv-9", format="messages")
+    with pytest.raises(RuntimeError, match="Invalid _conversation/status response"):
+        await Client(spawn=markdown_only).get_conversation_status("conv-9")
     # Version 1 without the query flag predates queries, so they are never sent.
     with pytest.raises(RuntimeError, match=r"_meta\.conversations\.query"):
         await Client(spawn=markdown_only).query_conversations("SELECT 1")

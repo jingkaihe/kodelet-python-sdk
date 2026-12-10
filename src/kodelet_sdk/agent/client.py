@@ -18,6 +18,7 @@ from .types import (
     ConversationFormat,
     ConversationQueryResult,
     ConversationSearchResults,
+    ConversationStatus,
     CreateSessionOptions,
     Profile,
     SpawnedProcess,
@@ -161,6 +162,63 @@ class Client:
 
         return await self.create_session(*args, **kwargs)
 
+    async def get_conversation_status(self, conversation_id: str) -> ConversationStatus:
+        """Read a conversation's status without loading its messages.
+
+        Each call runs a short-lived ``kodelet acp`` that never selects a runner.
+
+        :param conversation_id: Conversation to inspect.
+        :raises ConversationNotFoundError: The daemon has neither the
+            conversation nor any turn submitted to it.
+        """
+
+        conversation_id = _require_conversation_id(conversation_id)
+        result = await self._conversation_request(
+            "_conversation/status", {"conversationId": conversation_id}
+        )
+        if (
+            not isinstance(result, Mapping)
+            or result.get("id") != conversation_id
+            or not isinstance(result.get("running"), bool)
+        ):
+            raise RuntimeError("Invalid _conversation/status response from kodelet acp")
+        return cast(ConversationStatus, dict(result))
+
+    async def getConversationStatus(self, *args: Any, **kwargs: Any) -> ConversationStatus:
+        """CamelCase alias for :meth:`get_conversation_status`."""
+
+        return await self.get_conversation_status(*args, **kwargs)
+
+    async def stop_conversation(
+        self,
+        conversation_id: str,
+        *,
+        turn_id: str | None = None,
+    ) -> None:
+        """Ask the daemon to stop a conversation's running turn.
+
+        Returns once the daemon accepts the stop; poll
+        :meth:`get_conversation_status` for the turn's final status. Each call
+        runs a short-lived ``kodelet acp`` that never selects a runner.
+
+        :param conversation_id: Conversation to stop.
+        :param turn_id: Stop only this turn, including one the daemon accepted
+            but has not started.
+        :raises kodelet_sdk.agent.RPCError: The daemon rejected the stop request,
+            for example when the conversation has no active turn.
+        """
+
+        conversation_id = _require_conversation_id(conversation_id)
+        params: dict[str, Any] = {"conversationId": conversation_id}
+        if isinstance(turn_id, str) and turn_id.strip():
+            params["turnId"] = turn_id.strip()
+        await self._conversation_request("_conversation/stop", params)
+
+    async def stopConversation(self, *args: Any, **kwargs: Any) -> None:
+        """CamelCase alias for :meth:`stop_conversation`."""
+
+        return await self.stop_conversation(*args, **kwargs)
+
     async def search_conversations(
         self,
         query: str,
@@ -275,9 +333,7 @@ class Client:
         :raises ConversationNotFoundError: The daemon has no such conversation.
         """
 
-        conversation_id = conversation_id.strip() if isinstance(conversation_id, str) else ""
-        if not conversation_id:
-            raise ValueError("conversation_id must be a non-empty conversation ID")
+        conversation_id = _require_conversation_id(conversation_id)
         if format not in ("markdown", "messages"):
             raise ValueError("format must be markdown or messages")
         params: dict[str, Any] = {"conversationId": conversation_id, "format": format}
@@ -369,6 +425,13 @@ def _normalize_profile(profile: Any) -> Profile | None:
 
 def _clean_env(env: Mapping[str, str | None]) -> dict[str, str]:
     return {key: str(value) for key, value in env.items() if value is not None}
+
+
+def _require_conversation_id(conversation_id: str) -> str:
+    normalized = conversation_id.strip() if isinstance(conversation_id, str) else ""
+    if not normalized:
+        raise ValueError("conversation_id must be a non-empty conversation ID")
+    return normalized
 
 
 __all__ = ["Client"]

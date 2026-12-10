@@ -117,6 +117,11 @@ CLAUDE_PROFILE = ext.register_profile(
     anthropic={"platform": "anthropic"},
     anthropic_api_access="subscription",
 )
+GEMINI_PROFILE = ext.register_profile(
+    "gemini",
+    provider="google",
+    model="gemini-4-neon",
+)
 session = await client.create_session(profile=SEARCH_PROFILE)
 ```
 
@@ -183,14 +188,18 @@ response = await run_task
 
 Steering requires host support. `injected` means guidance was queued, not necessarily consumed. If the turn has just ended, the result is `promptRequired`; steering never starts a new turn automatically.
 
-### Searching, reading, and querying conversations
+### Inspecting, stopping, searching, and querying conversations
 
-Search saved conversations and read a transcript without a session or shelling out to `kodelet conversation`:
+Check a conversation's status, stop a running turn, search saved conversations, and read a transcript without opening a session or shelling out to `kodelet conversation`:
 
 ```python
 from kodelet_sdk import Client
 
 client = Client()
+status = await client.get_conversation_status(conversation_id)
+if status["running"]:
+    await client.stop_conversation(conversation_id)
+
 results = await client.search_conversations('"search index" sqlite', cwd="/srv/project", limit=5)
 for found in results["conversations"]:
     print(found["id"], found["title"], [match["snippet"] for match in found["matches"]])
@@ -199,6 +208,8 @@ for found in results["conversations"]:
 conversation = await client.get_conversation(results["conversations"][0]["id"])
 print(conversation["markdown"])
 ```
+
+`get_conversation_status()` returns a lightweight status snapshot without loading message history, including `running`, `messageCount`, `usage`, and `latestTurn`, raising `ConversationNotFoundError` for an unknown conversation. `stop_conversation(conversation_id, turn_id=...)` asks the daemon to cancel the running turn (or a specific queued/running `turn_id`) and returns once accepted; poll `get_conversation_status()` for the final turn state.
 
 Search follows `kodelet conversation search`, most relevant first: bare words match as prefixes, `"quoted text"` matches an exact phrase, and all terms must appear in the same message. `cwd` and `runner_id` filter results; `limit` (1-100, default 10) and `offset` page through them; and `matches` (1-10, default 3) sets the highlighted excerpts per conversation, with matched terms wrapped in `**`. `total` counts every match, and a nonzero `searchPending` means the index is still catching up. `get_conversation()` returns `markdown` by default, the transcript with tool calls and results after a metadata header, as `kodelet conversation show --format markdown` prints it; `format="messages"` returns role and content `messages` instead, and `truncate_tool_results=True` shortens verbose tool results in Markdown. Each call runs a short-lived `kodelet acp` that never selects a runner and requires a Kodelet release with ACP conversation methods.
 
@@ -224,6 +235,7 @@ Create an `Extension(name=..., version=...)`, then register synchronous or async
 | `@ext.tool(...)` | Model-callable tool with an input schema |
 | `@ext.command(...)` | Slash command or recipe, with optional aliases |
 | `@ext.on(event, ...)` | Lifecycle handler, such as `session.start`, `tool.call`, or `agent.end` |
+| `@ext.on_initialize` | Config-driven registration hook run once during `extension.initialize` |
 | `@ext.shortcut(...)` | Native TUI keyboard shortcut |
 | `ext.run_sync()` / `await ext.run()` | Serve an executable extension over stdio |
 
@@ -240,7 +252,7 @@ extensions:
       units: celsius
 ```
 
-All handlers receive these settings as `ctx.config` (default `{}`). Read or validate them in `session.start`, for example `Settings.model_validate(ctx.config)`, not during module-level registration. Treat the mapping as read-only. Resource reload restarts installed extensions with fresh settings; see [reload behavior](https://github.com/jingkaihe/kodelet/blob/main/docs/MANUAL.md#reloading-extensions).
+All handlers receive an isolated copy of these settings as `ctx.config` (default `{}`). To register tools or model profiles dynamically from configuration before declarations are returned to the host, use `@ext.on_initialize` (or `ext.on_initialize(fn)`), which runs once in registration order during the first `extension.initialize` request with the initialize params mapping (`params["extension"]["config"]`). Resource reload restarts installed extensions with fresh settings; see [reload behavior](https://github.com/jingkaihe/kodelet/blob/main/docs/MANUAL.md#reloading-extensions).
 
 ### Tool results and progress
 

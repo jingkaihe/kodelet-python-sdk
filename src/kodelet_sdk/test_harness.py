@@ -27,7 +27,7 @@ class ExtensionTestHarness:
             "capabilities": {"toolUpdates": True, "shortcuts": {"submit": True}},
         }
 
-    def initialize(self, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    async def initialize(self, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Initialize the extension with test defaults.
 
         Args:
@@ -49,13 +49,14 @@ class ExtensionTestHarness:
                 **{str(key): value for key, value in extension.items()},
             },
         }
+        result = await self._host.initialize(merged)
         self._initialized = True
-        return self._host.initialize(merged)
+        return result
 
     async def execute_tool(self, params: Mapping[str, Any]) -> dict[str, Any]:
         """Execute a registered tool through the extension host."""
 
-        self._ensure_initialized()
+        await self._ensure_initialized()
         return await run_with_host_rpc_client(
             self._host_rpc_client,
             lambda: self._host.execute_tool(params),
@@ -64,7 +65,7 @@ class ExtensionTestHarness:
     async def execute_command(self, params: Mapping[str, Any]) -> dict[str, Any]:
         """Execute a registered command through the extension host."""
 
-        self._ensure_initialized()
+        await self._ensure_initialized()
         return await run_with_host_rpc_client(
             self._host_rpc_client,
             lambda: self._host.execute_command(params),
@@ -73,7 +74,7 @@ class ExtensionTestHarness:
     async def execute_shortcut(self, params: Mapping[str, Any]) -> ShortcutResult | None:
         """Execute a registered shortcut through the extension host."""
 
-        self._ensure_initialized()
+        await self._ensure_initialized()
         return await run_with_host_rpc_client(
             self._host_rpc_client,
             lambda: self._host.execute_shortcut(params),
@@ -82,15 +83,15 @@ class ExtensionTestHarness:
     async def handle_event(self, params: Mapping[str, Any]) -> dict[str, Any]:
         """Dispatch an event to registered event handlers."""
 
-        self._ensure_initialized()
+        await self._ensure_initialized()
         return await run_with_host_rpc_client(
             self._host_rpc_client,
             lambda: self._host.handle_event(params),
         )
 
-    def _ensure_initialized(self) -> None:
+    async def _ensure_initialized(self) -> None:
         if not self._initialized:
-            self.initialize()
+            await self.initialize()
 
 
 async def create_test_harness(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -64,8 +65,28 @@ EventName: TypeAlias = Literal[
 ToolHandler = Callable[[Any, ToolContext], Awaitable[Any] | Any]
 CommandHandler = Callable[[Any, CommandContext], Awaitable[Any] | Any]
 EventHandler = Callable[[Any, EventContext], Awaitable[Any] | Any]
+InitializeHandler = Callable[..., Awaitable[Any] | Any]
 Entrypoint = Callable[["Extension"], Awaitable[None] | None]
 HandlerT = TypeVar("HandlerT", bound=Callable[..., Any])
+
+
+class InitializeExtensionInfo(TypedDict, total=False):
+    """Extension metadata sent by Kodelet during ``extension.initialize``."""
+
+    id: Required[str]
+    runnerId: str
+    config: Mapping[str, Any]
+    cwd: str
+    dataDir: str
+
+
+class InitializeParams(TypedDict, total=False):
+    """Parameters passed by Kodelet to ``extension.initialize``."""
+
+    protocolVersion: str
+    kodelet: Mapping[str, Any]
+    extension: InitializeExtensionInfo
+    capabilities: Mapping[str, Any]
 
 
 class ToolPresentation(TypedDict, total=False):
@@ -380,6 +401,13 @@ class EventHandlerRegistration:
     handler: EventHandler
 
 
+@dataclass(slots=True)
+class _InitState:
+    done: bool = False
+    error: BaseException | None = None
+    task: asyncio.Task[None] | None = None
+
+
 class Extension:
     """Register and run a Kodelet extension.
 
@@ -409,6 +437,40 @@ class Extension:
         self._handlers: list[EventHandlerRegistration] = []
         self._order = 0
         self._init_params: Mapping[str, Any] | None = None
+        self._initialize_handlers: list[InitializeHandler] = []
+        self._init_state = _InitState()
+
+    @overload
+    def on_initialize(self, handler: HandlerT, /) -> HandlerT: ...
+
+    @overload
+    def on_initialize(self) -> Callable[[HandlerT], HandlerT]: ...
+
+    def on_initialize(
+        self,
+        handler: HandlerT | object = _MISSING,
+        /,
+    ) -> HandlerT | Callable[[HandlerT], HandlerT]:
+        """Run a handler once on first initialization before declarations are returned.
+
+        Handlers run in registration order and receive the initialize params
+        mapping (including ``params["extension"]["config"]``), so they can
+        register tools, profiles, commands, shortcuts, or event handlers from
+        configuration. Raising an exception fails every initialization.
+
+        Supports direct registration (``ext.on_initialize(fn)``) and
+        decorator usage (``@ext.on_initialize`` or ``@ext.on_initialize()``).
+        """
+
+        def decorator(func: HandlerT) -> HandlerT:
+            if not callable(func):
+                raise TypeError("on_initialize requires a callable")
+            self._initialize_handlers.append(func)
+            return func
+
+        if handler is not _MISSING:
+            return decorator(cast(HandlerT, handler))
+        return decorator
 
     def set_metadata(
         self,
@@ -431,7 +493,7 @@ class Extension:
         self,
         name: str,
         *,
-        provider: Literal["openai", "anthropic"],
+        provider: Literal["openai", "anthropic", "google"],
         model: str,
         hidden: bool = False,
         **options: Any,
@@ -789,8 +851,12 @@ class Extension:
             return decorator(cast(HandlerT, handler))
         return decorator
 
-    def initialize(self, params: Mapping[str, Any]) -> dict[str, Any]:
+    async def initialize(self, params: Mapping[str, Any]) -> dict[str, Any]:
         """Handle Kodelet's ``extension.initialize`` JSON-RPC request.
+
+        Runs registered :meth:`on_initialize` handlers once on the first
+        call before declaring registrations. Later calls reuse the first
+        initialization outcome, including its failure.
 
         Args:
             params: Raw initialization parameters from the Kodelet host.
@@ -800,6 +866,7 @@ class Extension:
             registrations, shortcut registrations, and event subscriptions.
         """
 
+        await self._ensure_initialize_handlers_ran(params)
         capabilities = _mapping_or_empty(params.get("capabilities"))
         profiles_capability = _mapping_or_empty(capabilities.get("profiles"))
         if self._profiles and profiles_capability.get("remote") is not True:
@@ -807,7 +874,7 @@ class Extension:
                 "Remote extension profiles are not supported by this host; update the Kodelet "
                 "daemon and runner (capabilities.profiles.remote is required)"
             )
-        self._init_params = params
+        self._init_params = deepcopy(dict(params))
         extension = params.get("extension")
         extension_id = extension.get("id") if isinstance(extension, Mapping) else None
         result: dict[str, Any] = {
@@ -826,6 +893,34 @@ class Extension:
         if self._profiles:
             result["profiles"] = deepcopy(list(self._profiles.values()))
         return result
+
+    async def _ensure_initialize_handlers_ran(self, params: Mapping[str, Any]) -> None:
+        state = self._init_state
+        if state.done:
+            if state.error is not None:
+                raise state.error
+            return
+        if state.task is None:
+            snapshot = deepcopy(dict(params))
+            state.task = asyncio.create_task(self._run_initialize_handlers(snapshot))
+            state.task.add_done_callback(
+                lambda task: None if task.cancelled() else task.exception()
+            )
+        await state.task
+
+    async def _run_initialize_handlers(self, params: dict[str, Any]) -> None:
+        state = self._init_state
+        try:
+            for handler in list(self._initialize_handlers):
+                await _call_with_initialize_params(handler, params)
+        except BaseException as exc:
+            state.error = exc
+            state.done = True
+            raise
+        else:
+            state.done = True
+        finally:
+            state.task = None
 
     async def execute_tool(self, params: Mapping[str, Any]) -> dict[str, Any]:
         """Handle Kodelet's ``extension.tool.execute`` JSON-RPC request.
@@ -1166,6 +1261,29 @@ async def _call_with_input_and_context(
         if len(positional) == 0:
             return await maybe_await(handler())
         raise exc
+
+
+async def _call_with_initialize_params(
+    handler: Callable[..., Any],
+    params: dict[str, Any],
+) -> Any:
+    try:
+        return await maybe_await(handler(params))
+    except TypeError:
+        signature = inspect.signature(handler)
+        positional = [
+            parameter
+            for parameter in signature.parameters.values()
+            if parameter.kind
+            in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            and parameter.default is inspect.Parameter.empty
+        ]
+        if len(positional) == 0 and not any(
+            parameter.kind is inspect.Parameter.VAR_POSITIONAL
+            for parameter in signature.parameters.values()
+        ):
+            return await maybe_await(handler())
+        raise
 
 
 def _mapping_or_empty(value: Any) -> Mapping[str, Any]:

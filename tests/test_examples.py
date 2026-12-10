@@ -95,7 +95,7 @@ async def test_inline_calculator_example_executes_locally(
         "inline_calculator_example", ROOT / "examples" / "sdk" / "inline-extension-session"
     )
     harness = await create_test_harness(module.ext)
-    init = harness.initialize()
+    init = await harness.initialize()
 
     assert init["name"] == "calculator"
     assert [tool["name"] for tool in init["tools"]] == ["calculator"]
@@ -113,7 +113,7 @@ async def test_review_example_registers_recipe_command(tmp_path: Path) -> None:
         entrypoint,
     )
     harness = await create_test_harness(module.ext)
-    init = harness.initialize({"extension": {"id": "review", "cwd": str(tmp_path)}})
+    init = await harness.initialize({"extension": {"id": "review", "cwd": str(tmp_path)}})
 
     assert init["name"] == "review"
     assert init["commands"][0]["name"] == "review"
@@ -189,7 +189,7 @@ async def test_workspace_example_registers_choice_tool(tmp_path: Path) -> None:
 
     fake_rpc = FakeRPC()
     harness = await create_test_harness(module.ext, fake_rpc)
-    init = harness.initialize(
+    init = await harness.initialize(
         {"extension": {"id": "workspace", "cwd": str(tmp_path), "dataDir": str(tmp_path / "data")}}
     )
 
@@ -226,7 +226,7 @@ async def test_workspace_policy_fixture_tool_and_bash_policy(tmp_path: Path) -> 
 
     fake_rpc = FakeRPC()
     harness = await create_test_harness(module.ext, fake_rpc)
-    init = harness.initialize(
+    init = await harness.initialize(
         {"extension": {"id": "workspace", "cwd": str(tmp_path), "dataDir": str(tmp_path / "data")}}
     )
 

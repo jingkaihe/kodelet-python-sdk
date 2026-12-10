@@ -269,6 +269,64 @@ class ConversationNotFoundError(RuntimeError):
         self.conversation_id = conversation_id
 
 
+ConversationTurnStatus: TypeAlias = Literal[
+    "accepted",
+    "running",
+    "succeeded",
+    "failed",
+    "cancelled",
+    "interrupted",
+]
+
+
+class ConversationTurn(TypedDict):
+    """The daemon's record of one submitted turn."""
+
+    id: str
+    status: ConversationTurnStatus
+    result: NotRequired[str]
+    error: NotRequired[str]
+    createdAt: str
+    updatedAt: str
+
+
+class ConversationUsage(TypedDict):
+    """A conversation's token usage and estimated cost."""
+
+    inputTokens: int
+    outputTokens: int
+    cacheReadTokens: int
+    cacheWriteTokens: int
+    inputCost: float
+    outputCost: float
+    cacheReadCost: float
+    cacheWriteCost: float
+    totalCost: float
+    currentContextWindow: int
+    maxContextWindow: int
+
+
+class ConversationStatus(TypedDict):
+    """A conversation's state without its messages, cheap enough to poll.
+
+    A conversation whose first turn was accepted but not yet saved has only
+    ``id``, ``running``, and ``latestTurn``.
+    """
+
+    id: str
+    cwd: NotRequired[str]
+    profile: NotRequired[str]
+    model: NotRequired[str]
+    runnerId: NotRequired[str]
+    summary: NotRequired[str]
+    running: bool
+    messageCount: int
+    createdAt: NotRequired[str]
+    updatedAt: NotRequired[str]
+    usage: ConversationUsage
+    latestTurn: NotRequired[ConversationTurn]
+
+
 class SpawnOptions(TypedDict, total=False):
     cwd: str
     env: Mapping[str, str]
@@ -388,6 +446,10 @@ __all__ = [
     "ConversationSearchMatchKind",
     "ConversationSearchResult",
     "ConversationSearchResults",
+    "ConversationStatus",
+    "ConversationTurn",
+    "ConversationTurnStatus",
+    "ConversationUsage",
     "CreateSessionOptions",
     "DrainableBinaryWriter",
     "Profile",

@@ -137,7 +137,7 @@ async def test_widgets_use_sequences_and_surfaces_route_host_events() -> None:
         return {"action": "respond", "response": "opened"}
 
     harness = await create_test_harness(ext, FakeRPC())
-    harness.initialize(
+    await harness.initialize(
         {"capabilities": {"ui": {"widgets": True, "surfaces": True, "transcript": True}}}
     )
     await harness.execute_command(
@@ -316,7 +316,7 @@ async def test_same_surface_id_isolated_by_ui_scope_and_routes_scoped_events() -
         return {"action": "respond", "response": scope_id}
 
     harness = await create_test_harness(ext, FakeRPC())
-    harness.initialize({"capabilities": {"ui": {"surfaces": True}}})
+    await harness.initialize({"capabilities": {"ui": {"surfaces": True}}})
     for scope_id in ("conversation-a", "conversation-b"):
         await harness.execute_command(
             {
@@ -469,7 +469,7 @@ async def test_surface_ids_remain_exclusive_until_close_finishes() -> None:
         return {"action": "respond", "response": "opened"}
 
     harness = await create_test_harness(ext, FakeRPC())
-    harness.initialize({"capabilities": {"ui": {"surfaces": True}}})
+    await harness.initialize({"capabilities": {"ui": {"surfaces": True}}})
     await harness.execute_command(
         {
             "name": "exclusive",
@@ -528,7 +528,7 @@ async def test_failed_surface_close_keeps_ownership_and_can_be_retried() -> None
         return {"action": "respond", "response": "closed"}
 
     harness = await create_test_harness(ext, FakeRPC())
-    harness.initialize({"capabilities": {"ui": {"surfaces": True}}})
+    await harness.initialize({"capabilities": {"ui": {"surfaces": True}}})
     await harness.execute_command(
         {
             "name": "retry-close",
@@ -581,7 +581,7 @@ async def test_surface_update_during_pending_close_does_not_overtake_close() -> 
         return {"action": "respond", "response": "opened"}
 
     harness = await create_test_harness(ext, FakeRPC())
-    harness.initialize({"capabilities": {"ui": {"surfaces": True}}})
+    await harness.initialize({"capabilities": {"ui": {"surfaces": True}}})
     await harness.execute_command(
         {
             "name": "close-order",
@@ -638,7 +638,7 @@ async def test_surface_frames_keep_one_write_in_flight_and_latest_pending() -> N
         return {"action": "respond", "response": "opened"}
 
     harness = await create_test_harness(ext, FakeRPC())
-    harness.initialize({"capabilities": {"ui": {"surfaces": True}}})
+    await harness.initialize({"capabilities": {"ui": {"surfaces": True}}})
     await harness.execute_command(
         {
             "name": "bounded",
@@ -752,7 +752,7 @@ async def test_surface_routing_retains_only_initial_resize_and_focus_events() ->
         return {"action": "respond", "response": "opened"}
 
     harness = await create_test_harness(ext, FakeRPC())
-    harness.initialize({"capabilities": {"ui": {"surfaces": True}}})
+    await harness.initialize({"capabilities": {"ui": {"surfaces": True}}})
     await harness.execute_command(
         {
             "name": "early",
@@ -815,7 +815,7 @@ async def test_persistent_ui_ids_validate_before_routing_or_sequence_allocation(
         return {"action": "respond", "response": "validated"}
 
     harness = await create_test_harness(ext, FakeRPC())
-    harness.initialize({"capabilities": {"ui": {"widgets": True, "surfaces": True}}})
+    await harness.initialize({"capabilities": {"ui": {"widgets": True, "surfaces": True}}})
     await harness.execute_command(
         {
             "name": "validated",
@@ -863,7 +863,7 @@ async def test_persistent_ui_frame_collections_require_lists() -> None:
         return {"action": "respond", "response": "validated"}
 
     harness = await create_test_harness(ext, FakeRPC())
-    harness.initialize({"capabilities": {"ui": {"widgets": True, "surfaces": True}}})
+    await harness.initialize({"capabilities": {"ui": {"widgets": True, "surfaces": True}}})
     await harness.execute_command(
         {
             "name": "frames",
@@ -912,7 +912,7 @@ async def test_rejected_surface_open_releases_ownership_and_preserves_sequence()
         return {"action": "respond", "response": "opened"}
 
     harness = await create_test_harness(ext, FakeRPC())
-    harness.initialize({"capabilities": {"ui": {"surfaces": True}}})
+    await harness.initialize({"capabilities": {"ui": {"surfaces": True}}})
     await harness.execute_command(
         {
             "name": "retry",
@@ -951,7 +951,7 @@ async def test_persistent_ui_apis_are_capability_gated() -> None:
         return {"action": "respond", "response": "done"}
 
     harness = await create_test_harness(ext, FakeRPC())
-    harness.initialize({"capabilities": {}})
+    await harness.initialize({"capabilities": {}})
     await harness.execute_command(
         {
             "name": "ui",
@@ -984,8 +984,8 @@ async def test_test_harness_host_clients_are_isolated() -> None:
     second_rpc = FakeRPC()
     first = await create_test_harness(ext, first_rpc)
     second = await create_test_harness(ext, second_rpc)
-    first.initialize()
-    second.initialize()
+    await first.initialize()
+    await second.initialize()
 
     await first.execute_command(
         {
@@ -1036,8 +1036,8 @@ async def test_harness_none_and_falsey_clients_override_the_global_client() -> N
         await UIContext().notify("global")
         clientless = await create_test_harness(ext)
         falsey = await create_test_harness(ext, falsey_rpc)
-        clientless.initialize()
-        falsey.initialize()
+        await clientless.initialize()
+        await falsey.initialize()
         await clientless.execute_command(
             {
                 "name": "notify",
@@ -1093,8 +1093,8 @@ async def test_persistent_ui_state_uses_client_identity_for_equal_unhashable_cli
     first = await create_test_harness(ext, first_rpc)
     second = await create_test_harness(ext, second_rpc)
     capabilities = {"capabilities": {"ui": {"widgets": True}}}
-    first.initialize(capabilities)
-    second.initialize(capabilities)
+    await first.initialize(capabilities)
+    await second.initialize(capabilities)
     invocation = {
         "name": "widget",
         "invocation": {

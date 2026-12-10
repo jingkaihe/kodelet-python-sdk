@@ -21,6 +21,7 @@ from kodelet_sdk.execution import execution_args
         {"code_mode": "auto"},
         {"codeMode": None},
         {"code_mode": True},
+        {"provider": "unknown"},
     ],
 )
 def test_execution_options_reject_unknown_null_and_invalid_values(options: dict[str, Any]) -> None:
@@ -37,6 +38,14 @@ def test_code_mode_validation_wire_and_cli_encoding(key: str, mode: str) -> None
     assert options.to_wire() == {"codeMode": mode}
     assert execution_args(options) == [f"--code-mode={mode}"]
     assert ExecutionOptions.model_validate(options.to_wire()) == options
+
+
+@pytest.mark.parametrize("provider", ["openai", "anthropic", "google"])
+def test_execution_options_accept_supported_providers(provider: str) -> None:
+    options = ExecutionOptions.model_validate({"provider": provider})
+    assert options.provider == provider
+    assert options.to_wire() == {"provider": provider}
+    assert execution_args(options) == [f"--provider={provider}"]
 
 
 def test_execution_options_preserve_explicit_false_zero_and_empty_lists() -> None:
