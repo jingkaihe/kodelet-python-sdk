@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
@@ -16,10 +17,11 @@ from typing import (
     TypedDict,
     TypeVar,
     cast,
+    get_args,
     overload,
 )
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from ._utils import (
     AttrDict,
@@ -47,6 +49,11 @@ _MISSING = object()
 
 CommandAction = Literal["pass", "respond", "runAgent"]
 CommandKind = Literal["command", "recipe"]
+ExtensionHostKind: TypeAlias = Literal["runner", "daemon"]
+"""Where Kodelet runs an extension: beside a workspace, or once in the server."""
+ComposerButtonIcon: TypeAlias = Literal[
+    "check", "play", "sparkles", "search", "terminal", "wand",
+]
 EventName: TypeAlias = Literal[
     "session.start",
     "resources.discover",
@@ -69,12 +76,20 @@ InitializeHandler = Callable[..., Awaitable[Any] | Any]
 Entrypoint = Callable[["Extension"], Awaitable[None] | None]
 HandlerT = TypeVar("HandlerT", bound=Callable[..., Any])
 
+_PANEL_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+_MAX_TOOL_CARD_BYTES = 64 * 1024
+_BUILT_IN_COMMANDS = frozenset({"rename", "reload"})
+
 
 class InitializeExtensionInfo(TypedDict, total=False):
-    """Extension metadata sent by Kodelet during ``extension.initialize``."""
+    """Extension metadata sent by Kodelet during ``extension.initialize``.
+
+    ``host`` is ``"daemon"`` in the Kodelet server and otherwise omitted.
+    """
 
     id: Required[str]
     runnerId: str
+    host: ExtensionHostKind
     config: Mapping[str, Any]
     cwd: str
     dataDir: str
@@ -87,6 +102,33 @@ class InitializeParams(TypedDict, total=False):
     kodelet: Mapping[str, Any]
     extension: InitializeExtensionInfo
     capabilities: Mapping[str, Any]
+
+
+class PanelCollection(TypedDict):
+    """Project items that a panel template needs.
+
+    ``schema`` describes one item, as a Pydantic model, a ``TypeAdapter``, or a
+    JSON Schema mapping. A project that already has the collection keeps its own
+    definition.
+    """
+
+    name: str
+    description: str
+    schema: type[BaseModel] | TypeAdapter[Any] | JSONSchema
+
+
+class PanelSidebar(TypedDict):
+    """Project items listed in the sidebar below a panel's project.
+
+    ``label`` names the top-level field shown for each item. ``where`` keeps
+    items whose top-level fields equal these values; ``None`` matches a missing
+    field.
+    """
+
+    title: str
+    collection: str
+    label: str
+    where: NotRequired[Mapping[str, Any]]
 
 
 class ToolPresentation(TypedDict, total=False):
@@ -358,7 +400,7 @@ class AgentFinishedEvent(ExtensionEvent):
 
     event: Literal["agent.finished"]
     status: Literal["succeeded", "failed", "canceled"]
-    reason: str | None
+    reason: Literal["completed", "error", "canceled", "deadline_exceeded", "turn_limit"] | None
     error: str | None
 
 
@@ -421,14 +463,25 @@ class Extension:
         name: Optional display name returned during ``extension.initialize``.
             If omitted, Kodelet's configured extension id is used.
         version: Optional extension version returned during initialization.
+        host: Where Kodelet runs the extension. The default, ``"runner"``, is
+            beside a workspace. ``"daemon"`` runs an installed extension once in
+            the Kodelet server, for every conversation; it can register only
+            tools and their cards, and a conversation's files may be on another
+            machine. Requires Kodelet 0.10.0 or later.
     """
 
-    def __init__(self, *, name: str | None = None, version: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        name: str | None = None,
+        version: str | None = None,
+        host: ExtensionHostKind | None = None,
+    ) -> None:
         self._metadata: dict[str, str] = {}
-        if name is not None:
-            self._metadata["name"] = name
-        if version is not None:
-            self._metadata["version"] = version
+        self.set_metadata(name=name, version=version, host=host)
+        self._panel_templates: dict[str, dict[str, Any]] = {}
+        self._tool_cards: dict[str, dict[str, Any]] = {}
+        self._composer_buttons: dict[str, dict[str, Any]] = {}
         self._profiles: dict[str, dict[str, Any]] = {}
         self._tools: dict[str, ToolRegistration] = {}
         self._commands_by_name: dict[str, CommandRegistration] = {}
@@ -479,15 +532,27 @@ class Extension:
     ) -> None:
         """Set metadata advertised to Kodelet during initialization.
 
+        Call it from an :meth:`on_initialize` handler to choose ``host`` from
+        configuration; see :func:`configured_host`.
+
         Args:
-            metadata: Mapping of metadata keys such as ``name`` and ``version``.
+            metadata: Mapping of metadata keys: ``name``, ``version``, and
+                ``host`` (``"runner"`` or ``"daemon"``).
             **kwargs: Additional metadata values. Keyword arguments override
                 values from ``metadata``. ``None`` values are ignored.
+
+        Raises:
+            ValueError: If ``host`` is neither ``"runner"`` nor ``"daemon"``.
         """
 
-        for key, value in {**dict(metadata or {}), **kwargs}.items():
-            if value is not None:
-                self._metadata[key] = value
+        values = {
+            key: value
+            for key, value in {**dict(metadata or {}), **kwargs}.items()
+            if value is not None
+        }
+        if "host" in values and values["host"] not in get_args(ExtensionHostKind):
+            raise ValueError('Extension host must be "runner" or "daemon"')
+        self._metadata.update(values)
 
     def register_profile(
         self,
@@ -529,6 +594,70 @@ class Extension:
             "hidden": hidden,
         }
         return name
+
+    def register_panel_template(
+        self,
+        *,
+        name: str,
+        title: str,
+        html: str,
+        description: str | None = None,
+        icon: str | None = None,
+        sites: Sequence[str] | None = None,
+        collections: Sequence[PanelCollection] | None = None,
+        sidebar: PanelSidebar | None = None,
+    ) -> None:
+        """Offer a panel, a web page over a project's data, for projects to copy.
+
+        Users add it in the Web UI, or an agent does when asked. The project
+        keeps its own copy, so later changes here do not affect it. Requires
+        Kodelet 0.10.0 or later.
+
+        Args:
+            name: Up to 63 lowercase letters, numbers, and dashes.
+            title: Title shown to users.
+            html: The complete page, which uses the global ``kodelet`` object to
+                read and change items.
+            description: What the panel is for, shown to users and agents.
+            icon: Web UI icon: ``board``, ``calendar``, ``chart``, ``checklist``,
+                ``code``, ``database``, ``diagram``, ``document``, ``flask``,
+                ``image``, ``list``, ``map``, ``note``, ``panel``, ``table``, or
+                ``timeline``.
+            sites: HTTPS hosts the page loads from, such as
+                ``cdn.jsdelivr.net``. A user must approve each one.
+            collections: Collections to create in projects that lack them.
+            sidebar: Items to list in the sidebar below the project.
+
+        Raises:
+            ValueError: If the template is invalid or its name is already
+                registered.
+        """
+
+        if not _PANEL_NAME.fullmatch(name):
+            raise ValueError(
+                "Panel template names must have up to 63 lowercase letters, numbers and dashes"
+            )
+        if name in self._panel_templates:
+            raise ValueError(f"Duplicate panel template: {name}")
+        if not title.strip() or not html.strip():
+            raise ValueError(f"Panel template {name} needs a title and html")
+        template: dict[str, Any] = {"name": name, "title": title}
+        if description is not None:
+            template["description"] = description
+        if icon is not None:
+            template["icon"] = icon
+        if sites:
+            if isinstance(sites, str):
+                raise ValueError(f"Panel template {name} sites must be a list of hosts")
+            template["sites"] = list(sites)
+        template["html"] = html
+        if collections:
+            template["collections"] = [
+                _panel_collection_to_json(name, collection) for collection in collections
+            ]
+        if sidebar is not None:
+            template["sidebar"] = _panel_sidebar_to_json(name, sidebar)
+        self._panel_templates[name] = _json_snapshot(template, f"Panel template {name}")
 
     def register_tool(
         self,
@@ -628,6 +757,32 @@ class Extension:
             return func
 
         return decorator
+
+    def register_tool_card(self, *, tool: str, html: str) -> None:
+        """Show results of a registered tool as an HTML card in the Web UI.
+
+        Each result is saved with its own copy of the card. In the card's
+        sandbox, ``window.kodelet.result`` has ``tool``, ``success``, and
+        optional ``output``, ``error``, and ``data``: the ``content``,
+        ``error``, and ``data`` that the tool returned. Requires Kodelet 0.10.0
+        or later.
+
+        Args:
+            tool: Name of a tool already registered by this extension.
+            html: Self-contained HTML, at most 64 KiB in UTF-8.
+
+        Raises:
+            ValueError: If the card is invalid, the tool is unknown, or it
+                already has a card.
+        """
+
+        if not html.strip() or len(html.encode("utf-8")) > _MAX_TOOL_CARD_BYTES:
+            raise ValueError("Tool card HTML must be nonempty and at most 64 KiB")
+        if tool not in self._tools:
+            raise ValueError(f"Tool card requires a tool registered by this extension: {tool}")
+        if tool in self._tool_cards:
+            raise ValueError(f"Duplicate tool card: {tool}")
+        self._tool_cards[tool] = {"tool": tool, "html": html}
 
     def register_command(
         self,
@@ -733,6 +888,50 @@ class Extension:
             return func
 
         return decorator
+
+    def register_composer_button(
+        self,
+        *,
+        command: str,
+        title: str,
+        icon: ComposerButtonIcon | None = None,
+    ) -> None:
+        """Add a button to the Web UI composer that runs a registered command.
+
+        The button sends the command without arguments and keeps the user's
+        draft. Requires Kodelet 0.10.0 or later.
+
+        Args:
+            command: Primary name of a command already registered by this
+                extension, without the leading slash.
+            title: Label of 1-40 characters.
+            icon: Optional icon shown beside the label.
+
+        Raises:
+            ValueError: If the button is invalid, the command is unknown, an
+                alias, or built in, or it already has a button.
+        """
+
+        if not command or "/" in command or any(char.isspace() for char in command):
+            raise ValueError("Composer button needs a command name without / or arguments")
+        if command in _BUILT_IN_COMMANDS:
+            raise ValueError(f"Composer button cannot target a built-in command: {command}")
+        _require_display_text(title, 40, "Composer button title")
+        if icon is not None and icon not in get_args(ComposerButtonIcon):
+            raise ValueError(f"Unsupported composer button icon: {icon}")
+        registration = self._commands_by_name.get(command)
+        if registration is None or registration.name != command:
+            raise ValueError(
+                "Composer button requires a primary command registered by this extension: "
+                f"{command}"
+            )
+        if command in self._composer_buttons:
+            raise ValueError(f"Duplicate composer button: {command}")
+        self._composer_buttons[command] = {
+            "command": command,
+            "title": title,
+            **({"icon": icon} if icon is not None else {}),
+        }
 
     def register_shortcut(
         self,
@@ -888,10 +1087,17 @@ class Extension:
             ],
             "subscriptions": self._subscriptions(),
         }
-        if version := self._metadata.get("version"):
-            result["version"] = version
-        if self._profiles:
-            result["profiles"] = deepcopy(list(self._profiles.values()))
+        for key in ("version", "host"):
+            if value := self._metadata.get(key):
+                result[key] = value
+        for key, registrations in (
+            ("profiles", self._profiles),
+            ("panelTemplates", self._panel_templates),
+            ("toolCards", self._tool_cards),
+            ("composerButtons", self._composer_buttons),
+        ):
+            if registrations:
+                result[key] = deepcopy(list(registrations.values()))
         return result
 
     async def _ensure_initialize_handlers_ran(self, params: Mapping[str, Any]) -> None:
@@ -1173,6 +1379,36 @@ class Extension:
         ]
 
 
+def configured_host(
+    config: Mapping[str, Any] | None,
+    fallback: ExtensionHostKind,
+) -> ExtensionHostKind:
+    """Read the user's choice of host from an extension's ``host`` setting.
+
+    For extensions that work both beside a workspace and in the server. Declare
+    the result from an :meth:`Extension.on_initialize` handler::
+
+        @ext.on_initialize
+        def choose_host(params):
+            config = params["extension"].get("config")
+            ext.set_metadata(host=configured_host(config, "daemon"))
+
+    Args:
+        config: The extension's configuration.
+        fallback: Host to use when the setting is absent.
+
+    Raises:
+        ValueError: If the setting is neither ``"runner"`` nor ``"daemon"``.
+    """
+
+    value = (config or {}).get("host")
+    if value is None:
+        return fallback
+    if value not in get_args(ExtensionHostKind):
+        raise ValueError("config.host must be daemon or runner")
+    return value
+
+
 def define_extension(entrypoint: Entrypoint) -> Entrypoint:
     """Return an extension entrypoint unchanged.
 
@@ -1284,6 +1520,44 @@ async def _call_with_initialize_params(
         ):
             return await maybe_await(handler())
         raise
+
+
+def _require_display_text(value: str, limit: int, label: str) -> None:
+    if not value.strip() or len(value) > limit:
+        raise ValueError(f"{label} must have 1 to {limit} characters")
+
+
+def _json_snapshot(value: Any, label: str) -> Any:
+    # Unlike json_clone, keeps nulls: a schema default or a sidebar filter may be null.
+    try:
+        return json.loads(json.dumps(value, allow_nan=False))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be JSON: {exc}") from exc
+
+
+def _panel_collection_to_json(template: str, collection: PanelCollection) -> dict[str, Any]:
+    name, description = collection.get("name", ""), collection.get("description", "")
+    schema = collection.get("schema")
+    if not _PANEL_NAME.fullmatch(name) or not description.strip() or not schema:
+        raise ValueError(
+            f"Panel template {template} collections need a valid name, a description and a schema"
+        )
+    return {
+        "name": name,
+        "description": description,
+        "schema": SchemaAdapter(schema).json_schema(),
+    }
+
+
+def _panel_sidebar_to_json(template: str, sidebar: PanelSidebar) -> dict[str, Any]:
+    label = f"Panel template {template} sidebar"
+    if unknown := set(sidebar) - set(PanelSidebar.__annotations__):
+        raise ValueError(f"{label} has unknown fields: {', '.join(sorted(unknown))}")
+    _require_display_text(sidebar.get("title", ""), 60, f"{label} title")
+    if not _PANEL_NAME.fullmatch(sidebar.get("collection", "")):
+        raise ValueError(f"{label} needs a valid collection name")
+    _require_display_text(sidebar.get("label", ""), 80, f"{label} label")
+    return dict(sidebar)
 
 
 def _mapping_or_empty(value: Any) -> Mapping[str, Any]:

@@ -7,6 +7,7 @@ from typing import Any, Literal, NotRequired, Protocol, TypeAlias, TypedDict, ca
 from .._utils import AttrDict
 from ..api import Entrypoint, Extension
 from ..context import (
+    ConversationQueryResult,
     ToolContext,
     UIConfirmRequest,
     UIInputRequest,
@@ -240,25 +241,6 @@ class Conversation(TypedDict):
     updatedAt: str
     markdown: NotRequired[str]
     messages: NotRequired[list[ConversationMessage]]
-
-
-class ConversationQueryResult(TypedDict):
-    """Columns and rows of one :meth:`Client.query_conversations` statement.
-
-    Values are strings, numbers, or ``None``; integers beyond ±(2^53-1) arrive
-    as decimal strings, and text cut at ``max_cell_chars`` ends with
-    ``"… [+N chars]"``. ``truncated`` reports that the query produced more rows
-    than were returned and ``truncatedCells`` counts text values cut at
-    ``max_cell_chars``. ``indexPending`` counts conversations not yet in the
-    event log; results may be incomplete while it is nonzero.
-    """
-
-    columns: list[str]
-    rows: list[list[str | int | float | None]]
-    truncated: bool
-    truncatedCells: int
-    indexPending: int
-    elapsedMs: int
 
 
 class ConversationNotFoundError(RuntimeError):

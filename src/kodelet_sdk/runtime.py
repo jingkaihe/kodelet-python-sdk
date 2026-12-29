@@ -5,6 +5,7 @@ import json
 import sys
 import threading
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import redirect_stdout
 from typing import Any, Protocol, cast
 
 from .api import Entrypoint, Extension, create_extension_host
@@ -14,6 +15,10 @@ from .context import (
     _release_persistent_ui_state,
     run_with_host_rpc_client,
 )
+
+_SHUTDOWN_TIMEOUT_SEC = 1.0
+_METHOD_NOT_FOUND = -32601
+_SERVER_ERROR = -32000
 
 
 class _StdioRequestState:
@@ -281,6 +286,9 @@ class ExtensionMessageDispatcher:
     before :meth:`handle_message` returns. The owner must call :meth:`close`
     when the connection ends.
 
+    ``session.end`` handlers run at most once per connection: when the host
+    sends the event, or else when an initialized connection closes.
+
     Args:
         host: Extension instance owned by this connection.
         host_client: Reverse-RPC client and response transport for the connection.
@@ -301,6 +309,7 @@ class ExtensionMessageDispatcher:
         self._on_error = on_error
         self._pending_tasks: set[asyncio.Task[None]] = set()
         self._request_states: dict[int | str, _StdioRequestState] = {}
+        self._session_end: asyncio.Task[dict[str, Any]] | None = None
         self._closed = False
         self._close_task: asyncio.Task[None] | None = None
 
@@ -346,7 +355,7 @@ class ExtensionMessageDispatcher:
                 raise RuntimeError("Extension message dispatcher is closed")
         state = _StdioRequestState(request_id)
         task = asyncio.create_task(
-            _dispatch_request(self._host, self._host_client, message, state)
+            _dispatch_request(self._route, self._host_client, message, state)
         )
         state.task = task
         self._request_states[request_id] = state
@@ -390,8 +399,45 @@ class ExtensionMessageDispatcher:
             await state.cancel()
             await self._host_client.finish_request(state, asyncio.CancelledError())
         await self._host_client.close()
+        await self._finish_session_end()
         if self._pending_tasks:
             await asyncio.gather(*self._pending_tasks, return_exceptions=True)
+
+    async def _route(self, request: Mapping[str, Any]) -> Any:
+        params = request.get("params")
+        if (
+            request.get("method") == "extension.event.handle"
+            and isinstance(params, Mapping)
+            and params.get("event") == "session.end"
+        ):
+            # Shielded, so a disconnect lets cleanup finish instead of cancelling it.
+            return await asyncio.shield(self._start_session_end(params))
+        return await _dispatch(self._host, request)
+
+    def _start_session_end(self, params: Mapping[str, Any]) -> asyncio.Task[dict[str, Any]]:
+        if self._session_end is None:
+            self._session_end = asyncio.create_task(self._host.handle_event(params))
+        return self._session_end
+
+    async def _finish_session_end(self) -> None:
+        if self._host._init_params is None:
+            return
+        if self._session_end is not None and self._session_end.done():
+            return
+        params = {"id": "host-disconnected", "event": "session.end", "context": {}}
+
+        async def start() -> asyncio.Task[dict[str, Any]]:
+            return self._start_session_end(params)
+
+        # The host is gone, so handlers get no client: UI helpers do nothing.
+        task = await run_with_host_rpc_client(None, start)
+        _, unfinished = await asyncio.wait({task}, timeout=_SHUTDOWN_TIMEOUT_SEC)
+        if unfinished:
+            task.cancel()
+        elif not task.cancelled() and (error := task.exception()) is not None:
+            asyncio.get_running_loop().call_exception_handler(
+                {"message": "session.end handler failed", "exception": error, "task": task}
+            )
 
 
 async def run_extension(entrypoint: Extension | Entrypoint) -> None:
@@ -416,16 +462,26 @@ async def run_stdio_server(
     Args:
         host: Extension host to dispatch requests to.
         reader: Binary input stream. Defaults to ``sys.stdin.buffer``.
-        writer: Binary output stream. Defaults to ``sys.stdout.buffer``.
+        writer: Binary output stream. Defaults to ``sys.stdout.buffer``, and
+            ``print`` then writes to stderr while the server runs, so that it
+            cannot corrupt the protocol.
     """
 
     resolved_reader: BinaryReader = reader or cast(BinaryReader, sys.stdin.buffer)
-    resolved_writer: BinaryWriter = writer or cast(BinaryWriter, sys.stdout.buffer)
-    host_client = StdioHostRPCClient(resolved_writer)
+    if writer is None:
+        stdout = cast(BinaryWriter, sys.stdout.buffer)
+        with redirect_stdout(sys.stderr):
+            await _serve(host, resolved_reader, stdout)
+    else:
+        await _serve(host, resolved_reader, writer)
+
+
+async def _serve(host: Extension, reader: BinaryReader, writer: BinaryWriter) -> None:
+    host_client = StdioHostRPCClient(writer)
     dispatcher = ExtensionMessageDispatcher(host, host_client)
     try:
         while True:
-            payload = await asyncio.to_thread(read_frame, resolved_reader)
+            payload = await asyncio.to_thread(read_frame, reader)
             if payload is None:
                 break
 
@@ -448,7 +504,7 @@ async def run_stdio_server(
 
 
 async def _dispatch_request(
-    host: Extension,
+    dispatch: Callable[[Mapping[str, Any]], Awaitable[Any]],
     host_client: StdioHostRPCClient,
     message: Mapping[str, Any],
     state: _StdioRequestState,
@@ -459,10 +515,12 @@ async def _dispatch_request(
         try:
             response["result"] = await run_with_host_rpc_client(
                 request_client,
-                lambda: _dispatch(host, message),
+                lambda: dispatch(message),
             )
         except Exception as exc:
-            response["error"] = {"code": -32000, "message": str(exc)}
+            # A handler may raise HostRPCError to choose the code sent to Kodelet.
+            code = exc.code if isinstance(exc, HostRPCError) else _SERVER_ERROR
+            response["error"] = {"code": code or _SERVER_ERROR, "message": str(exc)}
         should_respond = state.active
         await host_client.finish_request(state)
         if should_respond:
@@ -491,7 +549,9 @@ async def _dispatch(host: Extension, request: Mapping[str, Any]) -> Any:
         return await host.execute_shortcut(params)
     if method == "extension.event.handle":
         return await host.handle_event(params)
-    raise ValueError(f"Unknown JSON-RPC method: {method}")
+    raise HostRPCError(
+        {"code": _METHOD_NOT_FOUND, "message": f"Unknown JSON-RPC method: {method}"}
+    )
 
 
 def _try_read_frame(buffer: bytes) -> tuple[bytes, bytes] | None:

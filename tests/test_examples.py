@@ -208,6 +208,70 @@ async def test_workspace_example_registers_choice_tool(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_changes_example_declares_web_ui_registrations(tmp_path: Path) -> None:
+    entrypoint = ROOT / "examples" / "changes" / "kodelet-extension-changes"
+    assert_executable(entrypoint)
+    module = load_module("changes_example", entrypoint)
+    harness = await create_test_harness(module.ext)
+    init = await harness.initialize({"extension": {"id": "changes", "cwd": str(tmp_path)}})
+
+    assert init["toolCards"][0]["tool"] == init["tools"][0]["name"] == "changed_files"
+    assert init["composerButtons"][0]["command"] == init["commands"][0]["name"]
+    template = init["panelTemplates"][0]
+    assert template["sidebar"]["collection"] == template["collections"][0]["name"]
+    assert template["sidebar"]["where"] == {"resolved": False}
+    assert set(template["collections"][0]["schema"]["required"]) == {"title", "resolved"}
+
+    def git(*args: str) -> None:
+        identity = ["-c", "user.name=test", "-c", "user.email=test@example.com"]
+        subprocess.run(["git", *identity, *args], cwd=tmp_path, check=True, capture_output=True)
+
+    (tmp_path / "app.py").write_text("one\ntwo\n")
+    git("init")
+    git("add", ".")
+    git("commit", "-m", "init")
+    (tmp_path / "app.py").write_text("one\nthree\nfour\n")
+    call = {"name": "changed_files", "context": {"cwd": str(tmp_path)}}
+    result = await harness.execute_tool(call)
+    assert result["data"] == {"files": [{"path": "app.py", "added": 2, "removed": 1}]}
+    failed = await harness.execute_tool({**call, "input": {"target": "--output=stolen"}})
+    assert "error" in failed
+    assert not (tmp_path / "stolen").exists()
+
+
+@pytest.mark.asyncio
+async def test_history_example_queries_the_calling_runner_and_folder() -> None:
+    entrypoint = ROOT / "examples" / "history" / "kodelet-extension-history"
+    assert_executable(entrypoint)
+    module = load_module("history_example", entrypoint)
+
+    class FakeRPC:
+        async def request(self, method: str, params: Any | None = None) -> Any:
+            assert method == "kodelet.conversations.query"
+            assert params is not None
+            assert "conversations.cwd = '/it''s'" in params["sql"]
+            assert "conversations.runner_id = 'runner-7'" in params["sql"]
+            assert params["maxRows"] == 10
+            columns = ["created_at", "tool_name", "content"]
+            return {"columns": columns, "rows": [["2026-12-29", "bash", "exit 1"]]}
+
+    harness = await create_test_harness(module.ext, FakeRPC())
+    init = await harness.initialize(
+        {
+            "extension": {"id": "history", "host": "daemon"},
+            "capabilities": {"conversations": {"query": True}},
+        }
+    )
+    # Kodelet refuses a server extension that registers anything but tools.
+    assert init["host"] == "daemon"
+    assert not init["commands"] and not init["subscriptions"] and not init["shortcuts"]
+    result = await harness.execute_tool(
+        {"name": "failed_tools", "context": {"cwd": "/it's", "runnerId": "runner-7"}}
+    )
+    assert result["content"] == "2026-12-29 bash: exit 1"
+
+
+@pytest.mark.asyncio
 async def test_workspace_policy_fixture_tool_and_bash_policy(tmp_path: Path) -> None:
     module = load_module(
         "workspace_policy_fixture",

@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-from collections.abc import Callable, Coroutine, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, Unpack, cast
 
 from .._utils import AttrDict
@@ -152,6 +152,34 @@ class Session:
         """CamelCase alias for :meth:`run_and_wait`."""
 
         return await self.run_and_wait(*args, **kwargs)
+
+    async def stream(
+        self,
+        options: RunOptions | str | None = None,
+        **kwargs: Unpack[RunOptions],
+    ) -> AsyncGenerator[AgentStreamEvent, None]:
+        """Run a prompt and yield its events as they arrive.
+
+        The last event is ``agent.end``, whose data is the final response. A
+        failed run raises after its events. Closing the generator early cancels
+        the run; wrap it in :func:`contextlib.aclosing` to do so as soon as a
+        loop breaks.
+        """
+
+        if self._running:
+            raise RuntimeError("Cannot run a Kodelet session while another run is in progress")
+        events: asyncio.Queue[AgentStreamEvent | None] = asyncio.Queue()
+        self.on("event", events.put_nowait)
+        run = asyncio.create_task(self.run_and_wait(options, **kwargs))
+        run.add_done_callback(lambda _run: events.put_nowait(None))
+        try:
+            while (event := await events.get()) is not None:
+                yield event
+            await run
+        finally:
+            self.off("event", events.put_nowait)
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
 
     async def steer(self, message: str) -> SessionSteerResult:
         """Queue a user steering message for the active run."""

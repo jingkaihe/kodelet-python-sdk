@@ -1,0 +1,53 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["kodelet-sdk"]
+# [tool.uv.sources]
+# kodelet-sdk = { path = "../..", editable = true }
+# ///
+"""An extension that runs in the Kodelet server and queries saved conversations."""
+
+from __future__ import annotations
+
+from kodelet_sdk import BaseModel, Extension, Field, ToolContext, ToolExecutionResult
+
+ext = Extension(name="history", version="0.1.0", host="daemon")
+
+
+class FailedToolsInput(BaseModel):
+    limit: int = Field(default=10, ge=1, le=100, description="Most failures to return")
+
+
+@ext.tool(
+    "failed_tools",
+    description="List the latest failed tool calls from past conversations in this folder",
+    input_schema=FailedToolsInput,
+)
+async def failed_tools(input: FailedToolsInput, ctx: ToolContext) -> ToolExecutionResult:
+    # Calls come from every runner, and two runners can have the same folder.
+    result = await ctx.query_conversations(
+        f"""
+        SELECT events.created_at, events.tool_name, events.content
+        FROM events JOIN conversations ON conversations.id = events.conversation_id
+        WHERE events.kind = 'tool-result' AND events.is_error
+          AND conversations.cwd = {_quote(ctx.cwd)}
+          AND conversations.runner_id = {_quote(ctx.runner_id or "")}
+        ORDER BY events.id DESC
+        """,
+        max_rows=input.limit,
+        max_cell_chars=300,
+    )
+    failures = [dict(zip(result["columns"], row, strict=True)) for row in result["rows"]]
+    lines = [f"{item['created_at']} {item['tool_name']}: {item['content']}" for item in failures]
+    return {
+        "content": "\n".join(lines) or "No failed tool calls.",
+        "structuredContent": {"failures": failures},
+    }
+
+
+def _quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+if __name__ == "__main__":
+    ext.run_sync()

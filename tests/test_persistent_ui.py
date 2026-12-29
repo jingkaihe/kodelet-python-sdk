@@ -82,6 +82,57 @@ async def test_native_takeover_and_closed_handles_are_client_and_opening_scoped(
 
 
 @pytest.mark.asyncio
+async def test_surface_close_handlers_run_once_in_order() -> None:
+    accept = True
+    handlers: list[Callable[[str, Any], None]] = []
+
+    class Host:
+        async def request(self, method: str, params: Any | None = None) -> Any:
+            return {"accepted": accept or method != "kodelet.ui.surface.close", "reason": "busy"}
+
+        def on_notification(self, handler: Callable[[str, Any], None]) -> Callable[[], None]:
+            handlers.append(handler)
+            return lambda: handlers.remove(handler)
+
+    ui = UIContext({"capabilities": {"ui": {"surfaces": True}}}, Host())
+    calls: list[str] = []
+    reported: list[str] = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda _loop, context: reported.append(str(context["exception"]))
+    )
+
+    def fail() -> None:
+        raise ValueError("handler failed")
+
+    surface = await ui.open_surface({"id": "canvas"})
+    surface.on_close(lambda: calls.append("first"))
+    surface.on_close(fail)
+    surface.on_close(lambda: calls.append("second"))
+    surface.on_close(lambda: calls.append("removed"))()
+    accept = False
+    with pytest.raises(RuntimeError, match="busy"):
+        await surface.close()
+    assert calls == []
+    accept = True
+    await surface.close()
+    await surface.close()
+    assert calls == ["first", "second"]
+    assert reported == ["handler failed"]
+    surface.on_close(lambda: calls.append("late"))()
+    assert calls == ["first", "second", "late"]
+
+    # The ID is free again by the time handlers run for a surface that the host closed.
+    reopened: list[asyncio.Task[UISurface]] = []
+    revoked = await ui.open_surface({"id": "canvas"})
+    revoked.on_close(
+        lambda: reopened.append(asyncio.create_task(ui.open_surface({"id": "canvas"})))
+    )
+    for handler in list(handlers):
+        handler("extension.ui.surface.closed", {"id": "canvas", "openSequence": 4})
+    assert (await reopened[0]).id == "canvas"
+
+
+@pytest.mark.asyncio
 async def test_widgets_use_sequences_and_surfaces_route_host_events() -> None:
     opened_surface: UISurface | None = None
     input_events: list[UISurfaceInputEvent] = []

@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import aclosing
 from typing import Any, cast
 
 import pytest
@@ -624,6 +625,87 @@ async def test_session_preserves_extension_follow_up_attribution_in_generic_even
         await client.close()
 
 
+def _answer(child: FakeACPProcess, text: str) -> None:
+    child.notify("session/update", {
+        "sessionId": "conv-1",
+        "update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": text},
+        },
+    })
+
+
+async def test_stream_yields_events_as_they_arrive_and_ends_with_the_response() -> None:
+    release = asyncio.Event()
+
+    async def on_prompt(_request: Mapping[str, Any], child: FakeACPProcess) -> None:
+        _answer(child, "Hel")
+        await release.wait()
+        _answer(child, "lo")
+
+    client = Client(spawn=lambda *_: FakeACPProcess(on_prompt=on_prompt))
+    try:
+        session = await client.create_session()
+        types: list[str] = []
+        text = ""
+        async for event in session.stream("greet"):
+            types.append(event.type)
+            if event.type == "assistant.message_delta":
+                text += event.data.deltaContent
+                release.set()  # The run is still waiting, so the first delta was live.
+                with pytest.raises(RuntimeError, match="another run is in progress"):
+                    await anext(session.stream("too early"))
+        assert text == "Hello"
+        assert types == [
+            "agent.start", "user.message", "assistant.message_delta", "assistant.message_delta",
+            "assistant.content_end", "assistant.message", "agent.end",
+        ]
+        assert event.data.content == "Hello"
+        assert event.data.stopReason == "end_turn"
+        assert session._listeners["event"] == []
+        assert (await session.run_and_wait("again")).content == "Hello"
+    finally:
+        await client.close()
+
+
+async def test_leaving_a_stream_cancels_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def on_prompt(_request: Mapping[str, Any], child: FakeACPProcess) -> None:
+        _answer(child, "Hello")
+        await asyncio.sleep(60)
+
+    client = Client(spawn=lambda *_: FakeACPProcess(on_prompt=on_prompt))
+    try:
+        session = await client.create_session()
+        cancelled: list[str] = []
+        monkeypatch.setattr(session._rpc, "cancel_session", cancelled.append)
+        async with aclosing(session.stream(message="greet")) as events:
+            async for event in events:
+                if event.type == "assistant.message_delta":
+                    break
+        assert cancelled == [session.id]
+        assert not session._running
+    finally:
+        await client.close()
+
+
+async def test_stream_raises_after_the_events_of_a_failed_run() -> None:
+    def on_prompt(_request: Mapping[str, Any], _child: FakeACPProcess) -> None:
+        raise ValueError("model unavailable")
+
+    client = Client(spawn=lambda *_: FakeACPProcess(on_prompt=on_prompt))
+    try:
+        session = await client.create_session()
+        types: list[str] = []
+        with pytest.raises(RPCError, match="model unavailable"):
+            async for event in session.stream("greet"):
+                types.append(event.type)
+        assert types == ["agent.start", "user.message", "agent.error"]
+        with pytest.raises(ValueError, match="non-empty message"):
+            await anext(session.stream(""))
+    finally:
+        await client.close()
+
+
 @pytest.mark.asyncio
 async def test_session_emits_compaction_events_without_adding_notices_to_output() -> None:
     markers: list[ContextCompactedData] = [
@@ -1127,15 +1209,16 @@ async def test_inline_callback_validation_dispatch_and_host_errors_stay_protocol
         await process.extension_call("extension.initialize", {
             "capabilities": {"conversations": {"fork": True}}
         })
+        execute = "extension.tool.execute"
         cases = [
-            ("extension.tool.execute", {"name": "fail", "input": {"value": "bad"}}, "validation"),
-            ("extension.tool.execute", {"name": "fail", "input": {"value": 4}}, "exploded"),
-            ("extension.tool.execute", {"name": "missing"}, "Unknown extension tool"),
-            ("extension.unknown", {}, "Unknown JSON-RPC method"),
+            (execute, {"name": "fail", "input": {"value": "bad"}}, -32000, "validation"),
+            (execute, {"name": "fail", "input": {"value": 4}}, -32000, "exploded"),
+            (execute, {"name": "missing"}, -32000, "Unknown extension tool"),
+            ("extension.unknown", {}, -32601, "Unknown JSON-RPC method"),
         ]
-        for method, params, error in cases:
+        for method, params, code, error in cases:
             response = await process.extension_call(method, params)
-            assert response["error"]["code"] == -32000
+            assert response["error"]["code"] == code
             assert error in response["error"]["message"]
         assert calls == [4]
         calling = asyncio.create_task(process.extension_call(

@@ -12,9 +12,12 @@ src/kodelet_sdk/      # SDK source
   context.py          # Tool/command/event context helpers
   runtime.py          # stdio JSON-RPC runtime
   schemas.py          # Pydantic/JSON Schema bridge
+  service.py          # Web plugin services (JSON-RPC lines over stdio)
   template.py         # Jinja2 rendering helper
   test_harness.py     # In-process extension test harness
 examples/            # Runnable example extensions
+  changes/            # Tool card, composer button, and panel template
+  history/            # Extension that runs in the Kodelet server
   review/             # Review command extension
   workspace/          # Workspace helper/policy extension
 tests/               # pytest coverage
@@ -44,7 +47,7 @@ uv run -- ruff check && uv run -- ty check && uv run -- pytest -q && uv build
 
 Generated build artifacts under `dist/`, virtualenvs, caches, and `__pycache__` should not be committed.
 
-Run the real-host configuration/follow-up gate with `KODELET_TEST_BINARY=/absolute/path/to/kodelet uv run -- pytest -q -s tests/test_host_integration.py`. It requires Kodelet `v0.8.42-beta` or newer and local `rg`/`fd` binaries, uses isolated state and a deterministic local model endpoint (no provider credentials), and stops its daemon on exit. Without the binary variable, this test is skipped.
+Run the real-host gate with `KODELET_TEST_BINARY=/absolute/path/to/kodelet uv run -- pytest -q -s tests/test_host_integration.py`. It requires Kodelet `0.10.0` or newer and local `git`, `rg`, and `fd` binaries, uses isolated state and a deterministic local model endpoint (no provider credentials), and stops its daemons on exit. It works in a temporary folder in your home directory, because resuming a session fails under macOS's `/var` link. Without the binary variable, these tests are skipped.
 
 ## Releases
 

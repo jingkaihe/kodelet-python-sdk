@@ -1,0 +1,107 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["kodelet-sdk"]
+# [tool.uv.sources]
+# kodelet-sdk = { path = "../..", editable = true }
+# ///
+"""Web UI registrations: a tool card, a composer button, and a panel template."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from kodelet_sdk import (
+    BaseModel,
+    CommandContext,
+    CommandResult,
+    Extension,
+    Field,
+    ToolContext,
+    ToolExecutionResult,
+)
+
+HERE = Path(__file__).parent
+
+ext = Extension(name="changes", version="0.1.0")
+
+
+class ChangedFilesInput(BaseModel):
+    target: str = Field(default="HEAD", description="Git ref to compare the working tree with")
+
+
+@ext.tool(
+    "changed_files",
+    description="List the files that differ from a git ref, with added and removed lines",
+    input_schema=ChangedFilesInput,
+)
+async def changed_files(input: ChangedFilesInput, ctx: ToolContext) -> ToolExecutionResult:
+    diff = await ctx.process.exec(
+        "git", ["diff", "--numstat", "--end-of-options", input.target, "--"], {"timeoutMs": 10_000}
+    )
+    if diff.exit_code != 0:
+        return {"content": "", "error": diff.stderr.strip() or "git diff failed"}
+    files = []
+    for line in diff.stdout.splitlines():
+        added, removed, path = line.split("\t", 2)
+        # Git prints "-" instead of a count for binary files.
+        files.append({"path": path, "added": _count(added), "removed": _count(removed)})
+    # The card reads `data`; the model and scripts do not need it.
+    return {"content": diff.stdout or "No changes.", "data": {"files": files}}
+
+
+def _count(value: str) -> int:
+    return int(value) if value.isdigit() else 0
+
+
+ext.register_tool_card(
+    tool="changed_files",
+    html=(HERE / "card.html").read_text(encoding="utf-8"),
+)
+
+
+@ext.command("review-changes", description="Review the uncommitted changes")
+async def review_changes(_input: dict, _ctx: CommandContext) -> CommandResult:
+    return {
+        "action": "runAgent",
+        "display": "Review my changes",
+        "prompt": (
+            "Call changed_files, then read the changed files and review them for bugs. "
+            "If this project has a review-notes collection, save each finding in it."
+        ),
+    }
+
+
+ext.register_composer_button(command="review-changes", title="Review changes", icon="check")
+
+
+class ReviewNote(BaseModel):
+    title: str = Field(min_length=1, description="The finding in one line.")
+    detail: str = Field(default="", description="What goes wrong, and where.")
+    resolved: bool = Field(description="Whether the finding has been dealt with.")
+
+
+ext.register_panel_template(
+    name="review-notes",
+    title="Review notes",
+    description="Lists review findings, which users add and resolve.",
+    icon="checklist",
+    html=(HERE / "panel.html").read_text(encoding="utf-8"),
+    collections=[
+        {
+            "name": "review-notes",
+            "description": "Review findings, shown by the Review notes panel. One item is one.",
+            "schema": ReviewNote,
+        }
+    ],
+    sidebar={
+        "title": "Open review notes",
+        "collection": "review-notes",
+        "label": "title",
+        "where": {"resolved": False},
+    },
+)
+
+
+if __name__ == "__main__":
+    ext.run_sync()

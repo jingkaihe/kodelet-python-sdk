@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Review notes</title>
+<style>
+  body { padding: 12px; }
+  form { display: flex; gap: 8px; margin-bottom: 12px; }
+  input[type="text"] { flex: 1; min-width: 0; }
+  input[type="text"], button {
+    padding: 6px 10px;
+    border: 1px solid var(--kodelet-line);
+    border-radius: 6px;
+    background: var(--kodelet-surface);
+  }
+  ul { margin: 0; padding: 0; list-style: none; }
+  li { padding: 8px 0; border-top: 1px solid var(--kodelet-line); overflow-wrap: anywhere; }
+  li.linked { background: var(--kodelet-surface); }
+  p { margin: 2px 0 0 24px; color: var(--kodelet-muted); white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<form id="add">
+  <input id="title" type="text" aria-label="New note" placeholder="Add a note" autocomplete="off" required>
+  <button type="submit">Add</button>
+</form>
+<ul id="notes"></ul>
+<script>
+"use strict";
+const COLLECTION = "review-notes";
+let linked = null; // The note that a sidebar link names.
+let notes = [];
+
+function draw() {
+  const open = notes.toSorted((a, b) => Number(!!a.data.resolved) - Number(!!b.data.resolved));
+  const rows = open.map((note) => {
+    const row = document.createElement("li");
+    row.className = note.id === linked ? "linked" : "";
+    const label = document.createElement("label");
+    const box = Object.assign(document.createElement("input"), {
+      type: "checkbox",
+      checked: !!note.data.resolved,
+    });
+    box.onchange = () => kodelet.items.update(note, { resolved: box.checked });
+    label.append(box, " " + (note.data.title || "Untitled"));
+    row.append(label);
+    if (note.data.detail) {
+      row.append(Object.assign(document.createElement("p"), { textContent: note.data.detail }));
+    }
+    return row;
+  });
+  const empty = Object.assign(document.createElement("li"), { textContent: "No notes yet." });
+  document.getElementById("notes").replaceChildren(...(rows.length ? rows : [empty]));
+}
+
+document.getElementById("add").onsubmit = async (event) => {
+  event.preventDefault();
+  const title = document.getElementById("title");
+  await kodelet.items.create(COLLECTION, { title: title.value, resolved: false });
+  title.value = "";
+};
+kodelet.items.watch(COLLECTION, (items) => {
+  notes = items;
+  draw();
+});
+kodelet.linkedItem().then((id) => {
+  linked = id;
+  draw();
+});
+</script>
+</body>
+</html>

@@ -11,7 +11,13 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
 import sys
+import tempfile
+import urllib.error
+import urllib.request
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -22,8 +28,38 @@ import kodelet_sdk
 from kodelet_sdk import Client, ExecutionOptions
 from kodelet_sdk.agent import RPCError
 
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
-@pytest.mark.skipif(not os.getenv("KODELET_TEST_BINARY"), reason="set KODELET_TEST_BINARY")
+pytestmark = pytest.mark.skipif(
+    not os.getenv("KODELET_TEST_BINARY"), reason="set KODELET_TEST_BINARY"
+)
+
+
+@pytest.fixture
+def tmp_path() -> Iterator[Path]:
+    """Replace pytest's folder, which macOS keeps under the /var link.
+
+    Kodelet saves a session's folder there without the /private prefix, and then
+    refuses to resume the session with the full path.
+    """
+
+    with tempfile.TemporaryDirectory(
+        prefix=".kodelet-sdk-test-", dir=Path.home(), ignore_cleanup_errors=True
+    ) as path:
+        yield Path(path)
+
+
+def copy_search_binaries(home: Path) -> None:
+    """Copy managed search binaries to avoid downloads without touching the live home."""
+
+    for name in ("rg", "fd"):
+        managed = Path.home() / ".kodelet/bin" / name
+        shutil.copy2(
+            managed if managed.is_file() else shutil.which(name) or name,
+            home / ".kodelet/bin" / name,
+        )
+
+
 async def test_real_host_config_follow_ups_reload_and_resume(tmp_path: Path) -> None:
     binary = await asyncio.to_thread(
         Path(os.environ["KODELET_TEST_BINARY"]).resolve,
@@ -33,13 +69,7 @@ async def test_real_host_config_follow_ups_reload_and_resume(tmp_path: Path) -> 
     home, state, workspace = (tmp_path / name for name in ("home", "state", "workspace"))
     for directory in (home / ".kodelet/bin", state, workspace / ".kodelet/extensions"):
         directory.mkdir(parents=True)
-    # Copy managed search binaries to avoid downloads without touching the live home.
-    for name in ("rg", "fd"):
-        managed = Path.home() / ".kodelet/bin" / name
-        shutil.copy2(
-            managed if managed.is_file() else shutil.which(name) or name,
-            home / ".kodelet/bin" / name,
-        )
+    copy_search_binaries(home)
     receipts = workspace / "receipts.jsonl"
     extension = workspace / ".kodelet/extensions/kodelet-extension-proof"
     extension.write_text(
@@ -516,3 +546,273 @@ ext.run_sync()
             finally:
                 model.close()
                 await model.wait_closed()
+
+
+async def _scripted_model(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    """Turn the message ``CALL <tool> <json>`` into that tool call."""
+
+    headers = (await reader.readuntil(b"\r\n\r\n")).decode().lower()
+    size = int(headers.split("content-length:", 1)[1].split("\r\n", 1)[0])
+    request = json.loads(await reader.readexactly(size))
+    last = request["messages"][-1]
+    text = "".join(part["text"] for part in last["content"]) if last["role"] == "user" else ""
+    message: dict[str, Any] = {"role": "assistant", "content": "done"}
+    streaming = request.get("stream", False)
+    if streaming and text.startswith("CALL "):
+        _, name, arguments = text.split(" ", 2)
+        function = {"name": name, "arguments": arguments}
+        call = {"index": 0, "id": f"call-{name}", "type": "function", "function": function}
+        message = {"role": "assistant", "tool_calls": [call]}
+    body = json.dumps({
+        "id": "fixture",
+        "object": "chat.completion.chunk" if streaming else "chat.completion",
+        "model": "gpt-4o",
+        "choices": [{
+            "index": 0,
+            "delta" if streaming else "message": message,
+            "finish_reason": "tool_calls" if "tool_calls" in message else "stop",
+        }],
+    }).encode()
+    if streaming:
+        body = b"data: " + body + b"\n\ndata: [DONE]\n\n"
+    content_type = "text/event-stream" if streaming else "application/json"
+    writer.write(
+        f"HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n"
+        f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body
+    )
+    await writer.drain()
+    writer.close()
+
+
+class _Host:
+    """An isolated Kodelet server on its own port, with its own home and data."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.workspace = root / "workspace"
+        self.url = ""
+        self.env = {
+            **os.environ,
+            "HOME": str(root / "home"),
+            "KODELET_BASE_PATH": str(root / "state"),
+            "KODELET_CONFIG_FILE": str(root / "config.yaml"),
+            "KODELET_CONFIG_FILE_MODE": "isolated",
+            "KODELET_SERVER": "",
+            "KODELET_AUTH_TOKEN": "",
+            "KODELET_PROOF_KEY": "local-fixture-only",
+        }
+
+    async def cli(self, *args: str) -> str:
+        def run() -> str:
+            return subprocess.run(
+                [os.environ["KODELET_TEST_BINARY"], *args],
+                cwd=self.workspace, env=self.env, check=True, capture_output=True, timeout=30,
+            ).stdout.decode()
+
+        return await asyncio.to_thread(run)
+
+    async def api(self, path: str, body: Any = None) -> Any:
+        """Call the server as its Web UI does, and return an error's status."""
+
+        def request() -> Any:
+            message = urllib.request.Request(
+                f"{self.url}/api{path}",
+                data=None if body is None else json.dumps(body).encode(),
+                headers={
+                    "Authorization": f"Bearer {self.env['KODELET_AUTH_TOKEN']}",
+                    "Content-Type": "application/json",
+                },
+            )
+            try:
+                with urllib.request.urlopen(message, timeout=30) as response:
+                    return json.loads(response.read())
+            except urllib.error.HTTPError as exc:
+                return exc.code
+
+        return await asyncio.to_thread(request)
+
+
+@asynccontextmanager
+async def _running_host(root: Path, executables: dict[str, str]) -> AsyncIterator[_Host]:
+    host = _Host(root)
+    extensions = root / "home/.kodelet/extensions"
+    for directory in (extensions, root / "home/.kodelet/bin", root / "state", host.workspace):
+        directory.mkdir(parents=True)
+    copy_search_binaries(root / "home")
+    for name, script in executables.items():
+        path = extensions / f"kodelet-extension-{name}"
+        path.write_text(f"#!/bin/sh\nexec '{sys.executable}' '{script}'\n")
+        path.chmod(0o700)
+    model = await asyncio.start_server(_scripted_model, "127.0.0.1", 0)
+    port = model.sockets[0].getsockname()[1]
+    profile = {
+        "provider": "openai",
+        "model": "gpt-4o",
+        "weak_model": "gpt-4o",
+        "openai": {
+            "base_url": f"http://127.0.0.1:{port}",
+            "api_mode": "chat_completions",
+            "api_key_env_var": "KODELET_PROOF_KEY",
+        },
+    }
+    config = {
+        "profile": "proof",
+        "profiles": {"proof": profile},
+        "extensions": {"enabled": True, "discover_path": False},
+        "skills": {"enabled": False},
+        "serve": {
+            "host": "127.0.0.1",
+            "port": 0,
+            "web_plugin_services": {"enabled": True},
+            "runner_workspace": str(host.workspace),
+            "runner_settings": {"skills": {"enabled": False}, "code_mode": "off"},
+        },
+    }
+    (root / "config.yaml").write_text(json.dumps(config))
+    (root / "config.yaml").chmod(0o600)
+    try:
+        await host.cli("server", "start")
+        host.url = json.loads((root / "state/server/connection.json").read_text())["url"]
+        token = root / "state/server/client-token"
+        host.env["KODELET_AUTH_TOKEN"] = token.read_text().strip()
+        yield host
+    finally:
+        try:
+            await host.cli("server", "stop")
+        finally:
+            model.close()
+            await model.wait_closed()
+
+
+async def _eventually(check: Callable[[], Awaitable[Any]]) -> Any:
+    for _ in range(50):
+        if result := await check():
+            return result
+        await asyncio.sleep(0.1)
+    raise AssertionError("the server never answered as expected")
+
+
+def _create_changed_repository(folder: Path) -> None:
+    (folder / "app.py").write_text("one\n")
+    identity = ["-c", "user.name=test", "-c", "user.email=test@example.com"]
+    for args in (["init"], ["add", "."], ["commit", "-m", "init"]):
+        subprocess.run(["git", *identity, *args], cwd=folder, check=True, capture_output=True)
+    (folder / "app.py").write_text("one\ntwo\n")
+
+
+async def test_real_host_panels_cards_buttons_and_server_extension(tmp_path: Path) -> None:
+    """The examples, written with the public API, against Kodelet 0.10.0 or later."""
+
+    examples = {
+        name: str(EXAMPLES / name / f"kodelet-extension-{name}") for name in ("changes", "history")
+    }
+    async with _running_host(tmp_path, examples) as host:
+        _create_changed_repository(host.workspace)
+
+        # A project copies the panel, and its sidebar lists the matching items.
+        await host.cli("project", "create", "Demo", "--cwd", str(host.workspace))
+        project = (await host.api("/projects"))["projects"][0]
+        base = f"/projects/{project['id']}"
+        templates = (await host.api(f"{base}/panel-templates"))["templates"]
+        assert [(item["id"], item["added"]) for item in templates] == [
+            ("changes/review-notes", False)
+        ]
+        await host.api(f"{base}/panel-templates", {"id": "changes/review-notes"})
+        panels = (await host.api(f"{base}/panels"))["panels"]
+        assert [panel["name"] for panel in panels] == ["review-notes"]
+        notes = [{"title": "Open one", "resolved": False}, {"title": "Old one", "resolved": True}]
+        items = [{"data": note} for note in notes]
+        change = {"collection": "review-notes", "items": items}
+        assert len((await host.api(f"{base}/data/apply", change))["items"]) == 2
+        invalid = {"collection": "review-notes", "items": [{"data": {"title": ""}}]}
+        assert await host.api(f"{base}/data/apply", invalid) == 400
+        sections = (await host.api(f"{base}/sidebar"))["sections"]
+        assert [row["label"] for row in sections[0]["rows"]] == ["Open one"]
+        print("PASS: panel template listed, added to a project, and shown in its sidebar")
+
+        # The button names a command that the composer can run.
+        query = f"runnerId={project['runnerId']}&cwd={host.workspace}"
+        commands = (await host.api(f"/chat/slash-commands?{query}"))["commands"]
+        buttons = {item["name"]: item["button"] for item in commands if "button" in item}
+        assert buttons == {"review-changes": {"title": "Review changes", "icon": "check"}}
+        print("PASS: composer button listed with its command")
+
+        client = Client(
+            command=os.environ["KODELET_TEST_BINARY"],
+            cwd=host.workspace, env=host.env, server=host.url,
+        )
+        try:
+            # A result is saved with its own copy of the card.
+            session = await client.create_session()
+            await asyncio.wait_for(session.run_and_wait("CALL changed_files {}"), 30)
+            saved = await host.api(f"/conversations/{session.id}/tools/call-changed_files")
+            metadata = saved["result"]["metadata"]
+            assert metadata["cardHtml"] == (EXAMPLES / "changes/card.html").read_text()
+            assert metadata["data"]["files"] == [{"path": "app.py", "added": 1, "removed": 0}]
+            print("PASS: tool card saved with its result")
+
+            # The server extension knows the calling runner, whose failure it finds.
+            failing = await client.create_session()
+            await asyncio.wait_for(
+                failing.run_and_wait('CALL changed_files {"target": "no-such-ref"}'), 30
+            )
+            inventory = (await host.api(f"/chat/tool-inventory?{query}"))["extensions"]
+            assert {item["id"]: item["scope"] for item in inventory}["history"] == "daemon"
+
+            async def failures() -> str | None:
+                asking = await client.create_session()
+                answer = [event async for event in asking.stream("CALL failed_tools {}")]
+                results = [event.data.result for event in answer if event.type == "tool.result"]
+                return results[0] if "no-such-ref" in results[0] else None
+
+            assert "changed_files" in await asyncio.wait_for(_eventually(failures), 60)
+            print("PASS: server extension queried conversations for the calling runner")
+        finally:
+            await client.close()
+
+
+async def test_real_host_calls_a_python_plugin_service(tmp_path: Path) -> None:
+    plugin = tmp_path / "plugin"
+    plugin.mkdir()
+    service = plugin / "service.py"
+    service.write_text(
+        f"""#!{sys.executable}
+from kodelet_sdk import BaseModel
+from kodelet_sdk.service import ConflictError, Service, ServiceContext, ServiceDatabase
+
+service = Service()
+db = ServiceDatabase()
+
+
+class Name(BaseModel):
+    name: str
+
+
+@service.method("name.set", input_schema=Name)
+def set_name(input: Name, ctx: ServiceContext) -> str:
+    if input.name == "taken":
+        raise ConflictError("That name is taken")
+    db.user(ctx).set("name", input.name)
+    return db.user(ctx).get("name")
+
+
+service.run_sync()
+"""
+    )
+    service.chmod(0o700)
+    (plugin / "index.js").write_text("export default function activate() {}\n")
+    transport = {"transport": "stdio", "command": str(service)}
+    manifest = {"name": "notebook", "apiVersion": 1, "service": transport}
+    (plugin / "plugin.json").write_text(json.dumps(manifest))
+    async with _running_host(tmp_path / "host", {}) as host:
+        await host.cli("web-plugin", "install", "--trust", "--trust-service", str(plugin))
+        installed = (await host.api("/web-plugins"))["plugins"][0]
+
+        async def call(name: Any) -> Any:
+            body = {"method": "name.set", "params": {"name": name}}
+            return await host.api(f"/web-plugins/notebook/{installed['digest']}/rpc", body)
+
+        assert await call("Ada") == {"result": "Ada"}
+        assert await call(None) == 400
+        assert await call("taken") == 409
+        print("PASS: Python plugin service called through the server")

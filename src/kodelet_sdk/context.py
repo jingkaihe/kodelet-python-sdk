@@ -219,6 +219,8 @@ class UISurface(Protocol):
         handler: Callable[[UISurfaceResizeEvent], None],
     ) -> Callable[[], None]: ...
 
+    def on_close(self, handler: Callable[[], None]) -> Callable[[], None]: ...
+
 
 class ToolUpdateRequest(TypedDict):
     """Accumulated tool-result snapshot sent to the Kodelet host."""
@@ -248,6 +250,34 @@ class HostRPCError(RuntimeError):
 
 class ConversationForkUnavailableError(RuntimeError):
     """The active tool invocation cannot provide a live conversation fork."""
+
+
+class ConversationQueryUnavailableError(RuntimeError):
+    """The host cannot answer conversation queries.
+
+    Only the Kodelet server can, for extensions that declare ``host="daemon"``.
+    """
+
+
+class ConversationQueryResult(TypedDict):
+    """Columns and rows of one read-only conversation query.
+
+    Returned by :meth:`Client.query_conversations` and
+    :meth:`ToolContext.query_conversations`. Values are strings, numbers, or
+    ``None``; integers beyond ±(2^53-1) arrive as decimal strings, and text cut
+    at ``max_cell_chars`` ends with ``"… [+N chars]"``. ``truncated`` reports
+    that the query produced more rows than were returned and ``truncatedCells``
+    counts text values cut at ``max_cell_chars``. ``indexPending`` counts
+    conversations not yet in the event log; results may be incomplete while it
+    is nonzero.
+    """
+
+    columns: list[str]
+    rows: list[list[str | int | float | None]]
+    truncated: bool
+    truncatedCells: int
+    indexPending: int
+    elapsedMs: int
 
 
 class BrowserConnection:
@@ -1098,6 +1128,8 @@ class _UISurfaceHandle:
         self._pending_focus_event: UISurfaceInputEvent | None = None
         self._resize_handlers: set[Callable[[UISurfaceResizeEvent], None]] = set()
         self._pending_resize_event: UISurfaceResizeEvent | None = None
+        # A dict, unlike a set, keeps registration order.
+        self._close_handlers: dict[Callable[[], None], None] = {}
         self._current_size: UISurfaceSize | None = None
 
     @property
@@ -1147,6 +1179,7 @@ class _UISurfaceHandle:
                 surface_key = (self._scope_id, self.id)
                 if state is not None and state.surfaces.get(surface_key) is self:
                     state.surfaces.pop(surface_key, None)
+                self._run_close_handlers()
             finally:
                 self._closing = False
                 self._schedule_frame_flush()
@@ -1184,6 +1217,38 @@ class _UISurfaceHandle:
             self._resize_handlers.discard(handler)
 
         return unsubscribe
+
+    def on_close(self, handler: Callable[[], None]) -> Callable[[], None]:
+        """Call ``handler`` once when the surface closes.
+
+        Covers :meth:`close`, closure by the host, and a lost host connection.
+        A handler registered on a closed surface is called immediately.
+
+        Returns:
+            A function that unsubscribes the handler.
+        """
+
+        if self._closed:
+            handler()
+            return lambda: None
+        self._close_handlers[handler] = None
+
+        def unsubscribe() -> None:
+            self._close_handlers.pop(handler, None)
+
+        return unsubscribe
+
+    def _run_close_handlers(self) -> None:
+        handlers = list(self._close_handlers)
+        self._close_handlers.clear()
+        for handler in handlers:
+            try:
+                handler()
+            except Exception as exc:
+                # The surface is already gone, so one handler must not stop the rest.
+                asyncio.get_running_loop().call_exception_handler(
+                    {"message": "Surface on_close handler failed", "exception": exc}
+                )
 
     def _activate(self) -> None:
         if self._closed:
@@ -1223,6 +1288,7 @@ class _UISurfaceHandle:
             if frame_task is not current_task:
                 frame_task.cancel()
         self._strong_client = None
+        self._run_close_handlers()
 
     def _schedule_frame_flush(self) -> None:
         if (
@@ -1294,6 +1360,7 @@ class _UISurfaceHandle:
                 key = (self._scope_id, self.id)
                 if state is not None and state.surfaces.get(key) is self:
                     state.surfaces.pop(key, None)
+                self._run_close_handlers()
             return
 
         input_event = method == "extension.ui.surface.input" and params.get("kind") in {
@@ -1542,6 +1609,11 @@ class SharedContext:
     ``storage``, ``path``, ``fs``, ``process``, ``env``, ``log``, and ``ui``.
     ``config`` is the extension's initialization settings mapping (default ``{}``).
     Treat it as read-only and validate its contents in your extension.
+    ``capabilities`` holds what the host advertised at initialization.
+
+    In an extension that runs in the server (``host="daemon"``), ``runner_id``
+    names the conversation's runner and ``cwd`` is a folder on that runner's
+    machine, which may not be this one.
     """
 
     def __init__(
@@ -1555,18 +1627,27 @@ class SharedContext:
         self.config: Mapping[str, Any] = (
             deepcopy(dict(config)) if isinstance(config, Mapping) else {}
         )
-        cwd = Path(str(context.get("cwd") or extension.get("cwd") or os.getcwd())).resolve(
-            strict=False
+        capabilities = (init or {}).get("capabilities")
+        self.capabilities: Mapping[str, Any] = (
+            deepcopy(dict(capabilities)) if isinstance(capabilities, Mapping) else {}
         )
+        requested_cwd = str(context.get("cwd") or extension.get("cwd") or os.getcwd())
+        cwd = Path(requested_cwd).resolve(strict=False)
         data_dir_value = extension.get("dataDir") or _default_data_dir(
             str(extension.get("id") or "extension")
         )
         data_dir = Path(str(data_dir_value)).resolve(strict=False)
         self.session_id = _optional_str(context.get("sessionId"))
-        self.runner_id = _optional_str(extension.get("runnerId"))
+        # The host sets it per call for server extensions, which serve every runner.
+        self.runner_id = _optional_str(context.get("runnerId")) or _optional_str(
+            extension.get("runnerId")
+        )
         self.conversation_id = _optional_str(context.get("conversationId"))
         self.ui_scope_id = _normalize_ui_scope_id(context.get("uiScopeId")) or None
-        self.cwd = str(cwd)
+        # A server extension must not follow local symlinks in another machine's path.
+        self.cwd = (
+            os.path.abspath(requested_cwd) if extension.get("host") == "daemon" else str(cwd)
+        )
         self.provider = _optional_str(context.get("provider"))
         self.model = _optional_str(context.get("model"))
         self.profile = _optional_str(context.get("profile"))
@@ -1641,6 +1722,63 @@ class ToolContext(SharedContext):
         self._tool_updates_enabled = _tool_updates_supported(init)
         self._conversation_fork_enabled = _conversation_fork_supported(init)
         self._conversation_hierarchy_enabled = _conversation_hierarchy_supported(init)
+
+    @property
+    def can_query_conversations(self) -> bool:
+        """Whether :meth:`query_conversations` is available on this host."""
+
+        conversations = self.capabilities.get("conversations")
+        return isinstance(conversations, Mapping) and conversations.get("query") is True
+
+    async def query_conversations(
+        self,
+        sql: str,
+        *,
+        max_rows: int | None = None,
+        max_cell_chars: int | None = None,
+    ) -> ConversationQueryResult:
+        """Run one read-only SQL statement on the event log of saved conversations.
+
+        Available during a tool call of an extension that runs in the server
+        (``host="daemon"``), with the tables that ``kodelet conversation query
+        --help`` describes. Elsewhere, use :meth:`Client.query_conversations`.
+        Requires Kodelet 0.10.0 or later.
+
+        Args:
+            sql: One ``SELECT``, ``WITH``, or ``VALUES`` statement.
+            max_rows: Maximum number of rows, 1-1000; defaults to 100.
+            max_cell_chars: Maximum characters per text value, 1-100000;
+                defaults to 4000. Cut text ends with ``"… [+N chars]"``.
+
+        Raises:
+            ConversationQueryUnavailableError: If the host does not answer
+                conversation queries.
+            HostRPCError: If Kodelet rejects the statement; the message
+                explains why.
+            RuntimeError: If the host returns an invalid response.
+        """
+
+        client = self._host_rpc_client
+        if client is None or not self.can_query_conversations:
+            raise ConversationQueryUnavailableError(
+                "Conversation queries are available only to daemon extensions"
+            )
+        sql = sql.strip()
+        if not sql:
+            raise ValueError("sql must be a non-empty query")
+        params: dict[str, Any] = {"sql": sql}
+        if max_rows is not None:
+            params["maxRows"] = max_rows
+        if max_cell_chars is not None:
+            params["maxCellChars"] = max_cell_chars
+        response = await client.request("kodelet.conversations.query", params)
+        if (
+            not isinstance(response, Mapping)
+            or not isinstance(response.get("columns"), list)
+            or not isinstance(response.get("rows"), list)
+        ):
+            raise RuntimeError("Invalid conversation query response from Kodelet host")
+        return cast(ConversationQueryResult, dict(response))
 
     async def update(
         self,

@@ -5,7 +5,10 @@ import gc
 import json
 import os
 import queue
+import subprocess
+import sys
 from collections.abc import Awaitable, Mapping
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -107,8 +110,11 @@ async def test_stdio_client_close_disconnects_open_surface_handles() -> None:
     surface = await open_task
     input_events: list[UISurfaceInputEvent] = []
     surface.on_input(input_events.append)
+    closed: list[str] = []
+    surface.on_close(lambda: closed.append("closed"))
 
     await client.close()
+    assert closed == ["closed"]
     surface.update(["after close"])
     client.handle_notification(
         "extension.ui.surface.input",
@@ -118,6 +124,7 @@ async def test_stdio_client_close_disconnects_open_surface_handles() -> None:
     await surface.close()
 
     assert input_events == []
+    assert closed == ["closed"]
     assert writer._buffer == bytearray()
 
 
@@ -1442,11 +1449,163 @@ async def test_message_dispatcher_returns_handler_errors_as_protocol_responses()
         })
         assert await asyncio.wait_for(messages.get(), timeout=1) == {
             "jsonrpc": "2.0", "id": "unknown",
-            "error": {"code": -32000, "message": "Unknown JSON-RPC method: extension.unknown"},
+            "error": {"code": -32601, "message": "Unknown JSON-RPC method: extension.unknown"},
         }
     finally:
         await dispatcher.close()
     assert errors == []
+
+
+class _Connection:
+    """An extension connection whose replies are read in order."""
+
+    def __init__(self, ext: Extension) -> None:
+        self.replies: asyncio.Queue[Mapping[str, Any]] = asyncio.Queue()
+        self.dispatcher = ExtensionMessageDispatcher(
+            ext, StdioHostRPCClient(send_message=self.replies.put)
+        )
+
+    async def send(self, method: str, params: Mapping[str, Any]) -> None:
+        await self.dispatcher.handle_message(
+            {"jsonrpc": "2.0", "id": method, "method": method, "params": params}
+        )
+
+    async def call(self, method: str, params: Mapping[str, Any]) -> Mapping[str, Any]:
+        await self.send(method, params)
+        return await asyncio.wait_for(self.replies.get(), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_handlers_choose_the_error_code_sent_to_the_host() -> None:
+    ext = Extension()
+
+    @ext.tool("reject", description="Reject")
+    def reject() -> str:
+        raise HostRPCError({"code": -32050, "message": "not today"})
+
+    connection = _Connection(ext)
+    reply = await connection.call("extension.tool.execute", {"name": "reject"})
+    assert reply["error"] == {"code": -32050, "message": "not today"}
+    await connection.dispatcher.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sent_by_host", [True, False])
+async def test_session_end_runs_once_whether_sent_or_disconnected(sent_by_host: bool) -> None:
+    ended: list[tuple[str, str | None]] = []
+    ext = Extension()
+
+    @ext.on("session.end")
+    async def end(event: Any, ctx: EventContext) -> None:
+        # Without a host, UI helpers do nothing instead of failing cleanup.
+        if not sent_by_host:
+            await ctx.ui.notify("bye")
+        ended.append((event.id, ctx.conversation_id))
+
+    connection = _Connection(ext)
+    await connection.call("extension.initialize", {"extension": {"id": "cleanup"}})
+    if sent_by_host:
+        params = {
+            "id": "end",
+            "event": "session.end",
+            "context": {"conversationId": "conversation"},
+        }
+        for _ in range(2):
+            assert (await connection.call("extension.event.handle", params))["result"] == {}
+    await connection.dispatcher.close()
+    await connection.dispatcher.close()
+    assert ended == [("end", "conversation") if sent_by_host else ("host-disconnected", None)]
+
+
+@pytest.mark.asyncio
+async def test_disconnect_lets_a_running_session_end_finish_within_a_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    outcomes: list[str] = []
+    started = asyncio.Event()
+
+    def connect(duration: float) -> _Connection:
+        ext = Extension()
+
+        @ext.on("session.end")
+        async def end(_event: Any, _ctx: EventContext) -> None:
+            started.set()
+            try:
+                await asyncio.sleep(duration)
+                outcomes.append("finished")
+            except asyncio.CancelledError:
+                outcomes.append("cancelled")
+                raise
+
+        return _Connection(ext)
+
+    quick = connect(0.05)
+    await quick.call("extension.initialize", {})
+    await quick.send("extension.event.handle", {"id": "end", "event": "session.end"})
+    await asyncio.wait_for(started.wait(), timeout=1)
+    await quick.dispatcher.close()
+    assert outcomes == ["finished"]
+
+    monkeypatch.setattr("kodelet_sdk.runtime._SHUTDOWN_TIMEOUT_SEC", 0.01)
+    slow = connect(60)
+    await slow.call("extension.initialize", {})
+    await asyncio.wait_for(slow.dispatcher.close(), timeout=1)
+    await _settle_event_loop()
+    assert outcomes == ["finished", "cancelled"]
+
+
+@pytest.mark.asyncio
+async def test_session_end_is_skipped_without_a_session_and_its_errors_are_logged() -> None:
+    ext = Extension()
+
+    @ext.on("session.end")
+    def end(_event: Any, _ctx: EventContext) -> None:
+        raise ValueError("cleanup failed")
+
+    reported: list[str] = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda _loop, context: reported.append(str(context["exception"]))
+    )
+    await _Connection(ext).dispatcher.close()
+    assert reported == []
+
+    connection = _Connection(ext)
+    await connection.call("extension.initialize", {})
+    await connection.dispatcher.close()
+    assert reported == ["cleanup failed"]
+
+
+def test_print_does_not_corrupt_the_stdio_protocol(tmp_path: Path) -> None:
+    script = tmp_path / "extension.py"
+    script.write_text(
+        """
+from kodelet_sdk import Extension
+
+ext = Extension()
+
+@ext.on_initialize
+def noisy():
+    print("stray\\n\\noutput")
+
+ext.run_sync()
+"""
+    )
+    request = json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "method": "extension.initialize", "params": {}}
+    ).encode()
+    process = subprocess.Popen(
+        [sys.executable, str(script)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert process.stdin is not None and process.stdout is not None
+    process.stdin.write(b"Content-Length: %d\r\n\r\n" % len(request) + request)
+    process.stdin.flush()
+    assert process.stdout.readline().startswith(b"Content-Length: ")
+    _, stderr = process.communicate(timeout=10)
+    assert process.returncode == 0
+    assert stderr.decode() == "stray\n\noutput\n"
 
 
 class MemoryReader:

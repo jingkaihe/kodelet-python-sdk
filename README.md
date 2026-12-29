@@ -83,6 +83,19 @@ print("\nfinal:", response.content)
 await client.close()
 ```
 
+Or iterate over one run's events. Leaving the `aclosing` block cancels a run that is still going, and a failed run raises after its events:
+
+```python
+from contextlib import aclosing
+
+async with aclosing(session.stream("help me choose an approach")) as events:
+    async for event in events:
+        if event.type == "assistant.message_delta":
+            print(event.data.deltaContent, end="", flush=True)
+        elif event.type == "agent.end":
+            print("\nfinal:", event.data.content)
+```
+
 `tool.update` replaces the previous snapshot for that tool call; it is not a delta. Listeners receive every update, while `response.events` keeps only the latest snapshot and the final result.
 
 Session options include:
@@ -237,6 +250,9 @@ Create an `Extension(name=..., version=...)`, then register synchronous or async
 | `@ext.on(event, ...)` | Lifecycle handler, such as `session.start`, `tool.call`, or `agent.end` |
 | `@ext.on_initialize` | Config-driven registration hook run once during `extension.initialize` |
 | `@ext.shortcut(...)` | Native TUI keyboard shortcut |
+| `ext.register_tool_card(...)` | HTML card for a tool's results in the Web UI |
+| `ext.register_composer_button(...)` | Web UI button that runs a command |
+| `ext.register_panel_template(...)` | Panel that projects can add |
 | `ext.run_sync()` / `await ext.run()` | Serve an executable extension over stdio |
 
 `turn.end` runs after every completed model iteration and its tool results, including tool-only iterations with an empty `response`. Both `turn.end` and `agent.end` can return follow-ups to continue the run; neither is a termination notification. `agent.finished` reports the final outcome, including cancellation. `AgentFinishedEvent` carries `status` (`succeeded`, `failed`, or `canceled`) and optional `reason` and `error`; handler results are ignored.
@@ -363,6 +379,80 @@ return {"followUps": [{
 
 Only `text` is required; visibility defaults to `visible`. Hidden notifications reach the model but not normal transcripts. Stable keys and increasing positive revisions deduplicate per extension/conversation across resumes. Legacy `followUpMessages` remains supported; both lists merge by handler priority. Unkeyed follow-ups can loop indefinitely with `max_turns=0`. See [follow-up semantics](https://github.com/jingkaihe/kodelet/blob/main/docs/MANUAL.md#extension-events) for validation and persistence details.
 
+### Web UI cards, buttons, and panels
+
+These need Kodelet 0.10.0 or later; older versions ignore them. After registering the `changed_files` tool and the `review-changes` command:
+
+```python
+from pathlib import Path
+
+from kodelet_sdk import BaseModel
+
+HERE = Path(__file__).parent
+
+
+class ReviewNote(BaseModel):
+    title: str
+    resolved: bool
+
+
+ext.register_tool_card(tool="changed_files", html=(HERE / "card.html").read_text())
+ext.register_composer_button(command="review-changes", title="Review changes", icon="check")
+ext.register_panel_template(
+    name="review-notes",
+    title="Review notes",
+    icon="checklist",
+    html=(HERE / "panel.html").read_text(),
+    collections=[
+        {"name": "review-notes", "description": "Review findings.", "schema": ReviewNote},
+    ],
+    sidebar={
+        "title": "Open review notes",
+        "collection": "review-notes",
+        "label": "title",
+        "where": {"resolved": False},
+    },
+)
+```
+
+- **Cards** are self-contained HTML of up to 64 KiB, saved with each result. They read `window.kodelet.result`, which has `tool`, `success`, and the `output`, `error`, and `data` that the tool returned.
+- **Buttons** send the command without arguments and keep the user's draft. Titles have up to 40 characters; icons are `check`, `play`, `sparkles`, `search`, `terminal`, and `wand`.
+- **Panel templates** are web pages over a project's data. Users add one in the Web UI, or ask an agent to. `sites` lists the HTTPS hosts that the page loads from, which users must approve. A collection's `schema` is a Pydantic model or a JSON Schema mapping. The optional `sidebar` lists matching items below the project.
+
+Put untrusted text on the page with `textContent`, never `innerHTML`. See [`examples/changes`](examples/changes) for a working card and panel, and [the Kodelet reference](https://github.com/jingkaihe/kodelet/blob/main/docs/extension-design.md#panel-templates) for limits and the panel API.
+
+### Extensions in the server
+
+An extension normally runs beside a workspace. With Kodelet 0.10.0 or later, one that needs only Kodelet's own data can run in the server instead, once for every conversation:
+
+```python
+ext = Extension(name="history", host="daemon")
+
+
+@ext.tool("count_chats", description="Count the saved conversations of this runner")
+async def count_chats(_input, ctx: ToolContext) -> str:
+    runner = (ctx.runner_id or "").replace("'", "''")
+    result = await ctx.query_conversations(
+        f"SELECT count(*) FROM conversations WHERE runner_id = '{runner}'"
+    )
+    return str(result["rows"][0][0])
+```
+
+Install it where the server runs, in `~/.kodelet/extensions`, a plugin, or `PATH`, then run `/reload`. Older Kodelet versions ignore `host` and run it beside the workspace, where queries are unavailable. It can register only tools and their cards. Calls come from many conversations at once: `ctx.runner_id` names the conversation's runner, and `ctx.cwd` is a folder on that machine, which may not be this one.
+
+`ctx.query_conversations(sql, max_rows=..., max_cell_chars=...)` works during a tool call and returns the same result as [`client.query_conversations()`](#inspecting-stopping-searching-and-querying-conversations). It raises `HostRPCError` for a rejected statement and `ConversationQueryUnavailableError` outside the server; check `ctx.can_query_conversations` first if the extension supports both.
+
+To let users choose with a `host` setting, declare it in an initialize handler. `params["extension"].get("host")` is `"daemon"` when the server is starting the extension:
+
+```python
+from kodelet_sdk import configured_host
+
+
+@ext.on_initialize
+def choose_host(params):
+    ext.set_metadata(host=configured_host(params["extension"].get("config"), "daemon"))
+```
+
 ### Keyboard shortcuts
 
 Shortcuts run in local native `kodelet chat` sessions:
@@ -402,6 +492,7 @@ Pydantic schemas validate inputs before handlers run and generate JSON Schema fo
 Handlers receive `ctx` with call metadata and these helpers:
 
 - `ctx.config` for extension-specific initialization settings (default `{}`; treat as read-only).
+- `ctx.capabilities` for what the host supports, as advertised at initialization.
 - `ctx.storage.read_text/write_text/read_json/write_json(...)` for extension data files.
 - `ctx.path.resolve_workspace_path(...)` and `ctx.path.relative_to_workspace(...)`.
 - `ctx.fs.exists/read_text/write_text/list(...)` for workspace file access.
@@ -409,6 +500,7 @@ Handlers receive `ctx` with call metadata and these helpers:
 - `ctx.env.get(...)` for environment access.
 - `ctx.log.debug/info/warn/error(...)` for JSON logs to stderr.
 - `await ctx.fork_conversation(name=...)` to snapshot the active tool's conversation for an ACP session.
+- `await ctx.query_conversations(sql)` to query saved conversations from an [extension in the server](#extensions-in-the-server).
 - `await ctx.browser.acquire()` for runner-local access to the conversation's shared browser from an installed tool.
 - `await ctx.acquire_background_task(...)` to keep runtime resources alive after a handler returns.
 - `ctx.ui.input/confirm/select/notify(...)` for host UI reverse-RPC calls.
@@ -471,18 +563,60 @@ surface = await ctx.ui.open_surface(
 surface.on_resize(
     lambda event: surface.update([f"Surface size: {event['width']}×{event['height']}"])
 )
+surface.on_close(lambda: print("preview closed"))
 surface.update(["Preview ready"])
 await surface.close()
 await ctx.ui.set_widget("status", None)  # Remove the widget.
 ```
 
-`append_transcript()` and `set_widget()` are no-ops without host support; `open_surface()` raises `RuntimeError`. Surface updates replace existing content. If `surface.close()` fails, the handle remains valid for retry.
+`append_transcript()` and `set_widget()` are no-ops without host support; `open_surface()` raises `RuntimeError`. Surface updates replace existing content. If `surface.close()` fails, the handle remains valid for retry. `on_close()` handlers run once when the surface closes, also when the host closes it or disconnects.
 
 ## Runtime behavior
 
 - Requests run concurrently. Cancellation or disconnection raises `asyncio.CancelledError` in async handlers; late request-scoped UI calls and updates are rejected.
+- `session.end` handlers run once: when the host sends the event, or else when it disconnects. After a disconnect they have one second, and UI helpers do nothing.
+- `print()` writes to stderr while an extension runs, since stdout carries the protocol.
+- A handler can raise `HostRPCError({"code": ..., "message": ...})` to choose the error code sent to Kodelet.
 - Persistent widgets and surfaces can outlive the handler that opened them, but remain scoped to their conversation.
 - ACP messages are limited to 64 MiB each. Pipe failures and oversized messages fail pending requests and stop the subprocess.
+
+## Web plugin services
+
+`kodelet_sdk.service` writes the optional server side of a [trusted web plugin](https://github.com/jingkaihe/kodelet/blob/main/docs/web-plugins/README.md) in Python. It needs Kodelet 0.10.0 or later with [plugin services enabled](https://github.com/jingkaihe/kodelet/blob/main/docs/MANUAL.md#trusted-web-plugins).
+
+```python
+#!/usr/bin/env -S uv run --script
+# /// script
+# dependencies = ["kodelet-sdk>=0.10"]
+# ///
+from kodelet_sdk import BaseModel, Field
+from kodelet_sdk.service import Service, ServiceContext, ServiceDatabase
+
+service = Service()
+db = ServiceDatabase()
+
+
+class Name(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+
+
+@service.method("name.get")
+def get_name(_input, ctx: ServiceContext):
+    return db.user(ctx).get("name")
+
+
+@service.method("name.set", input_schema=Name)
+def set_name(input: Name, ctx: ServiceContext):
+    db.user(ctx).set("name", input.name)
+
+
+if __name__ == "__main__":
+    service.run_sync()
+```
+
+Copy the executable to the server yourself and give its absolute path in `plugin.json`: `"service": {"transport": "stdio", "command": "/srv/notebook/service.py"}`. The plugin's JavaScript then calls `await service.call("name.set", { name: "Ada" })`.
+
+The service runs as the server's OS user, for all users, one call at a time with a limit of 30 seconds. Authorize with `ctx.user_id`, `ctx.roles`, and the optional `ctx.project_id`, not with identity from the input. Raise `ForbiddenError()` or `ConflictError(message)` to tell the caller why a call failed; they see other errors only as "plugin service failed". Tracebacks and `print()` go to stderr, which Kodelet 0.10.0 discards, so log to a file under `ctx.data_dir` if you need to. `ServiceDatabase` keeps JSON values in `kv.sqlite` under `ctx.data_dir`: `db.user(ctx)` for each user, and `db.project(ctx)` for each user in the selected project.
 
 ## Testing extensions
 
@@ -516,5 +650,7 @@ Other examples:
 
 - `examples/sdk/basic-agent-session` — one prompt and its final response.
 - `examples/sdk/streaming-agent-session` — live assistant and tool output.
+- `examples/changes/kodelet-extension-changes` — tool card, composer button, and panel template for the Web UI.
+- `examples/history/kodelet-extension-history` — extension that runs in the server and queries saved conversations.
 - `examples/review/kodelet-extension-review` — review command extension.
 - `examples/workspace/kodelet-extension-workspace` — workspace helper/policy extension.

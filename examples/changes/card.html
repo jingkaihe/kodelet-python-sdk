@@ -1,0 +1,26 @@
+<style>
+  body { padding: 4px 0; }
+  .file { display: flex; gap: 8px; align-items: center; }
+  .path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .added { color: #3f9142; }
+  .removed { color: #d1453b; }
+</style>
+<div id="files"></div>
+<script>
+  // File names are untrusted, so they are set as text and never as HTML.
+  const element = (tag, name, text) =>
+    Object.assign(document.createElement(tag), { className: name, textContent: text });
+  const files = kodelet.result.data?.files ?? [];
+  for (const file of files) {
+    const row = element("div", "file", "");
+    row.append(
+      element("span", "path", file.path),
+      element("span", "added", "+" + file.added),
+      element("span", "removed", "−" + file.removed)
+    );
+    document.getElementById("files").append(row);
+  }
+  if (files.length === 0) {
+    document.getElementById("files").textContent = kodelet.result.error ?? "No changes";
+  }
+</script>
