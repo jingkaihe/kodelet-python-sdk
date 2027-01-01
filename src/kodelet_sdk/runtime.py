@@ -15,6 +15,7 @@ from .context import (
     _release_persistent_ui_state,
     run_with_host_rpc_client,
 )
+from .workspace_rpc import WorkspaceRPC
 
 _SHUTDOWN_TIMEOUT_SEC = 1.0
 _METHOD_NOT_FOUND = -32601
@@ -292,6 +293,7 @@ class ExtensionMessageDispatcher:
     Args:
         host: Extension instance owned by this connection.
         host_client: Reverse-RPC client and response transport for the connection.
+        workspace_rpc: Only the installed stdio server supplies this dispatcher.
         on_error: Optional synchronous callback for asynchronous dispatch/send
             failures. Handler exceptions become JSON-RPC error responses instead.
             Without a callback, failures go to the event loop exception handler.
@@ -302,10 +304,13 @@ class ExtensionMessageDispatcher:
         host: Extension,
         host_client: StdioHostRPCClient,
         *,
+        workspace_rpc: WorkspaceRPC | None = None,
         on_error: Callable[[Exception], None] | None = None,
     ) -> None:
         self._host = host
         self._host_client = host_client
+        self._available_rpc = workspace_rpc
+        self._workspace_rpc: WorkspaceRPC | None = None
         self._on_error = on_error
         self._pending_tasks: set[asyncio.Task[None]] = set()
         self._request_states: dict[int | str, _StdioRequestState] = {}
@@ -344,6 +349,17 @@ class ExtensionMessageDispatcher:
         if not isinstance(request_id, int | str):
             return
 
+        # Pin the mode before scheduling any initialization hooks. A subsequent
+        # initialize cannot repurpose an agent connection as a runner companion.
+        if method == "extension.initialize" and self._available_rpc is not None:
+            params = message.get("params")
+            caps = params.get("capabilities") if isinstance(params, Mapping) else None
+            rpc = caps.get("workspaceRpc") if isinstance(caps, Mapping) else None
+            version = rpc.get("version") if isinstance(rpc, Mapping) else None
+            if type(version) is int and version == 1:
+                self._workspace_rpc = self._available_rpc
+            self._available_rpc = None
+
         previous = self._request_states.get(request_id)
         if previous is not None:
             await previous.cancel()
@@ -354,8 +370,12 @@ class ExtensionMessageDispatcher:
             if self._closed:
                 raise RuntimeError("Extension message dispatcher is closed")
         state = _StdioRequestState(request_id)
+        rpc = self._workspace_rpc
         task = asyncio.create_task(
-            _dispatch_request(self._route, self._host_client, message, state)
+            _dispatch_request(
+                rpc.dispatch if rpc else self._route, self._host_client, message, state,
+                reverse_rpc=rpc is None,
+            )
         )
         state.task = task
         self._request_states[request_id] = state
@@ -399,7 +419,8 @@ class ExtensionMessageDispatcher:
             await state.cancel()
             await self._host_client.finish_request(state, asyncio.CancelledError())
         await self._host_client.close()
-        await self._finish_session_end()
+        if self._workspace_rpc is None:
+            await self._finish_session_end()
         if self._pending_tasks:
             await asyncio.gather(*self._pending_tasks, return_exceptions=True)
 
@@ -478,7 +499,7 @@ async def run_stdio_server(
 
 async def _serve(host: Extension, reader: BinaryReader, writer: BinaryWriter) -> None:
     host_client = StdioHostRPCClient(writer)
-    dispatcher = ExtensionMessageDispatcher(host, host_client)
+    dispatcher = ExtensionMessageDispatcher(host, host_client, workspace_rpc=host._workspace_rpc)
     try:
         while True:
             payload = await asyncio.to_thread(read_frame, reader)
@@ -508,8 +529,10 @@ async def _dispatch_request(
     host_client: StdioHostRPCClient,
     message: Mapping[str, Any],
     state: _StdioRequestState,
+    *,
+    reverse_rpc: bool,
 ) -> None:
-    request_client = _RequestScopedHostRPCClient(host_client, state)
+    request_client = _RequestScopedHostRPCClient(host_client, state) if reverse_rpc else None
     try:
         response: dict[str, Any] = {"jsonrpc": "2.0", "id": state.request_id}
         try:

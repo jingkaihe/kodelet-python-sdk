@@ -162,6 +162,7 @@ from .task_progress import (
 )
 from .template import render_template
 from .test_harness import ExtensionTestHarness, create_test_harness
+from .workspace_rpc import RPCContext, RPCSchema
 
 ExtensionHost = Extension
 Pydantic = pydantic
@@ -247,6 +248,8 @@ __all__ = [
     "Profile",
     "ProfileInput",
     "Pydantic",
+    "RPCContext",
+    "RPCSchema",
     "ResourcesDiscoverEvent",
     "RunOptions",
     "Session",

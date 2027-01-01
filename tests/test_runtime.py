@@ -7,7 +7,8 @@ import os
 import queue
 import subprocess
 import sys
-from collections.abc import Awaitable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Mapping
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, cast
 
@@ -24,11 +25,13 @@ from kodelet_sdk import (
     Extension,
     Field,
     HostRPCError,
+    RPCContext,
     ShortcutContext,
     ShortcutResult,
     ToolContext,
     ToolExecutionResult,
     ToolPresentation,
+    TypeAdapter,
     UIContext,
     UISurfaceInputEvent,
     UISurfaceResizeEvent,
@@ -1698,7 +1701,7 @@ class RpcTestClient:
             if response.get("id") != request_id:
                 continue
             if "error" in response:
-                raise RuntimeError(response["error"]["message"])
+                raise HostRPCError(response["error"])
             return response.get("result")
 
     def notify(self, method: str, params: Any | None = None) -> None:
@@ -1744,6 +1747,197 @@ class RpcTestClient:
         else:
             result = {"status": "submitted", "value": "from-host"}
         self._server_reader.feed(_frame({"jsonrpc": "2.0", "id": message["id"], "result": result}))
+
+
+RPC_INIT = {
+    "extension": {"id": "files", "config": {"limits": {"rows": 3}}},
+    "capabilities": {"workspaceRpc": {"version": 1}},
+}
+RPC_CALLER = {
+    "cwd": "/work", "runnerId": "r1", "userId": "ada", "roles": ["terminal"], "plugin": "files",
+}
+RPC_CALL = {"name": "files.list", "version": 2, "input": {"n": 1}, "context": RPC_CALLER}
+
+
+@asynccontextmanager
+async def _stdio(ext: Extension) -> AsyncIterator[RpcTestClient]:
+    reader, writer = MemoryReader(), MemoryWriter()
+    server = asyncio.create_task(run_stdio_server(ext, reader, writer))
+    try:
+        yield RpcTestClient(reader, writer)
+    finally:
+        reader.close()
+        await server
+
+
+class _Rows(BaseModel, extra="forbid"):
+    n: int = Field(gt=0)
+
+
+def test_rpc_registration_requires_unique_versioned_methods_and_two_schemas() -> None:
+    ext = Extension()
+
+    def register(name: str, version: Any = 1, schema: Any = _Rows) -> None:
+        ext.register_rpc(
+            name=name, version=version, input_schema=schema, output_schema=_Rows,
+            execute=lambda value, _ctx: value,
+        )
+
+    register("rows.add-1_x")
+    for name in ("rows.add-1_x", "", "rpc.list", "1bad", "a b", "files.*", "a" * 129, "a\n"):
+        with pytest.raises(ValueError):
+            register(name, 2)
+    for version in (0, True, 1.5, -1, 2**53):
+        with pytest.raises(ValueError, match="version"):
+            register("other", version)
+    with pytest.raises(ValueError, match="schemas"):
+        ext.rpc("other", version=1)(lambda value, _ctx: value)
+    with pytest.raises(ValueError, match="schemas"):
+        register("other", schema={"type": "object"})
+
+
+async def test_only_first_installed_stdio_initialize_can_select_rpc() -> None:
+    ext = Extension()
+
+    @ext.on_initialize
+    def setup(params: Any) -> None:
+        assert "workspaceRpc" not in params["capabilities"]
+
+    @ext.rpc("echo", version=1)
+    def echo(value: str, _ctx: RPCContext) -> str:
+        return value
+
+    inline = _Connection(ext)
+    try:
+        init = await inline.call("extension.initialize", RPC_INIT)
+        assert "rpcMethods" not in init["result"]
+        assert (await inline.call("extension.rpc.execute", RPC_CALL))["error"]["code"] == -32601
+        assert "workspaceRpc" in RPC_INIT["capabilities"]
+    finally:
+        await inline.dispatcher.close()
+
+    for version in (True, 2, "1", None):
+        async with _stdio(Extension()) as client:
+            for transport in (version, 1):
+                caps = {"workspaceRpc": {"version": transport}}
+                result = await client.call("extension.initialize", {"capabilities": caps})
+                assert "rpcMethods" not in result
+                with pytest.raises(HostRPCError) as exc:
+                    await client.call("extension.rpc.execute", RPC_CALL)
+                assert exc.value.code == -32601
+
+
+@pytest.mark.parametrize("host", ["daemon", "runner"])
+async def test_rpc_rejects_daemon_host_before_and_after_initialization_hooks(host: str) -> None:
+    ext = Extension()
+    ran = asyncio.Event()
+
+    @ext.on_initialize
+    def setup(_params: Any) -> None:
+        ran.set()
+        ext.set_metadata(host="daemon")
+
+    async with _stdio(ext) as client:
+        init = {**RPC_INIT, "extension": {"id": "files", "host": host}}
+        with pytest.raises(HostRPCError, match="Workspace RPC failed") as exc:
+            await client.call("extension.initialize", init)
+        assert exc.value.code == -32603
+        assert ran.is_set() == (host == "runner")
+        with pytest.raises(HostRPCError):
+            await client.call("extension.rpc.execute", RPC_CALL)
+
+
+async def test_rpc_isolates_agent_handlers_validates_both_schemas_and_masks_errors() -> None:
+    ext = Extension(version="1.2")
+    ext.register_profile("demo", provider="openai", model="demo")
+    contexts: list[RPCContext] = []
+    ended = asyncio.Event()
+
+    @ext.on("session.end")
+    def end(_event: Any, _ctx: EventContext) -> None:
+        ended.set()
+
+    @ext.on_initialize
+    def setup(params: Any) -> None:
+        assert params["capabilities"] == RPC_INIT["capabilities"]
+
+        @ext.rpc("files.list", version=2)
+        async def rows(value: _Rows, ctx: RPCContext) -> _Rows:
+            contexts.append(ctx)
+            if value.n == 2:
+                raise HostRPCError({"code": -32602, "message": "private"})
+            return cast(Any, {"n": 0}) if value.n == 3 else value
+
+    async with _stdio(ext) as client:
+        result = await client.call("extension.initialize", RPC_INIT)
+        (method,) = result.pop("rpcMethods")
+        assert result == {
+            "name": "files", "version": "1.2", "tools": [], "commands": [],
+            "shortcuts": [], "subscriptions": [],
+        }
+        assert method == {
+            "name": "files.list", "version": 2, "inputSchema": _Rows.model_json_schema(),
+            "outputSchema": _Rows.model_json_schema(mode="serialization"),
+        }
+        for other in ("extension.tool.execute", "extension.initialize", "extension.event.handle"):
+            with pytest.raises(HostRPCError) as exc:
+                await client.call(other, {"event": "session.end"})
+            assert exc.value.code == -32601
+        for changes in (
+            {"name": "missing"}, {"version": 1}, {"input": None}, {"input": {"n": "1"}},
+            {"input": {"n": 1, "x": 2}}, {"context": {}}, {"context": {**RPC_CALLER, "roles": 1}},
+        ):
+            with pytest.raises(HostRPCError, match="Invalid workspace RPC input") as exc:
+                await client.call("extension.rpc.execute", {**RPC_CALL, **changes})
+            assert exc.value.code == -32602
+        assert not contexts
+        for conversation in ({}, {"conversationId": "c1"}):
+            caller = {**RPC_CALLER, **conversation, "config": {"limits": {}}, "ui": True}
+            reply = await client.call("extension.rpc.execute", {**RPC_CALL, "context": caller})
+            assert reply == {"n": 1}
+            ctx = contexts[-1]
+            assert ctx == RPCContext(
+                "/work", "r1", conversation.get("conversationId"), "ada",
+                ("terminal",), "files", {"limits": {"rows": 3}},
+            )
+            with pytest.raises(TypeError):
+                ctx.config["limits"]["rows"] = 0
+            assert not hasattr(ctx, "ui")
+        for n in (2, 3):
+            with pytest.raises(HostRPCError, match=r"^Workspace RPC failed$") as exc:
+                await client.call("extension.rpc.execute", {**RPC_CALL, "input": {"n": n}})
+            assert exc.value.code == -32603
+        assert not client.host_requests
+    assert not ended.is_set()
+
+
+async def test_rpc_cancels_without_late_reply_and_preserves_json_values() -> None:
+    ext = Extension()
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    @ext.rpc("files.list", version=2, input_schema=TypeAdapter(Any), output_schema=TypeAdapter(Any))
+    async def echo(value: Any, _ctx: RPCContext) -> Any:
+        if value == "wait":
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+        return object() if value == "invalid" else value
+
+    async with _stdio(ext) as client:
+        await client.call("extension.initialize", RPC_INIT)
+        client._server_reader.feed(_frame({
+            "jsonrpc": "2.0", "id": "slow", "method": "extension.rpc.execute",
+            "params": {**RPC_CALL, "input": "wait"},
+        }))
+        await asyncio.wait_for(started.wait(), 2)
+        client.notify("$/cancelRequest", {"id": "slow"})
+        await asyncio.wait_for(cancelled.wait(), 2)
+        with pytest.raises(HostRPCError, match="Workspace RPC failed"):
+            await client.call("extension.rpc.execute", {**RPC_CALL, "input": "invalid"})
+        for value in (None, False, "", [], {"nested": None}):
+            assert await client.call("extension.rpc.execute", {**RPC_CALL, "input": value}) == value
 
 
 async def _settle_event_loop() -> None:

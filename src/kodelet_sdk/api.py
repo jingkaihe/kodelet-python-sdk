@@ -18,6 +18,7 @@ from typing import (
     TypeVar,
     cast,
     get_args,
+    get_type_hints,
     overload,
 )
 
@@ -44,6 +45,7 @@ from .context import (
 )
 from .execution import ExtensionProfileOptions
 from .schemas import JSONSchema, SchemaAdapter, SchemaLike, infer_schema_from_callable
+from .workspace_rpc import RPCHandler, RPCSchema, WorkspaceRPC
 
 _MISSING = object()
 
@@ -483,6 +485,7 @@ class Extension:
         self._tool_cards: dict[str, dict[str, Any]] = {}
         self._composer_buttons: dict[str, dict[str, Any]] = {}
         self._profiles: dict[str, dict[str, Any]] = {}
+        self._workspace_rpc = WorkspaceRPC(self._initialize_metadata)
         self._tools: dict[str, ToolRegistration] = {}
         self._commands_by_name: dict[str, CommandRegistration] = {}
         self._command_registrations: list[CommandRegistration] = []
@@ -658,6 +661,60 @@ class Extension:
         if sidebar is not None:
             template["sidebar"] = _panel_sidebar_to_json(name, sidebar)
         self._panel_templates[name] = _json_snapshot(template, f"Panel template {name}")
+
+    def register_rpc(
+        self,
+        *,
+        name: str,
+        version: int,
+        input_schema: RPCSchema,
+        output_schema: RPCSchema,
+        execute: RPCHandler,
+    ) -> None:
+        """Register a web plugin method on an installed runner extension, never a tool.
+
+        Args:
+            name: Exact method name in the plugin's ``runnerRpc.methods`` binding.
+            version: Positive integer contract version, not the package version.
+            input_schema: Pydantic model or TypeAdapter for the incoming JSON value.
+            output_schema: Pydantic model or TypeAdapter for the returned value.
+            execute: Sync or async callable receiving validated input and an
+                :class:`RPCContext`. Return one JSON value, not a tool result.
+        """
+
+        self._workspace_rpc.register(name, version, input_schema, output_schema, execute)
+
+    def rpc(
+        self,
+        name: str,
+        *,
+        version: int,
+        input_schema: RPCSchema | None = None,
+        output_schema: RPCSchema | None = None,
+    ) -> Callable[[HandlerT], HandlerT]:
+        """Decorate a runner method; see :meth:`register_rpc` for arguments.
+
+        Omitted schemas are inferred from the first parameter and return
+        annotations. Both directions are validated. Requires Kodelet 0.11+.
+        """
+
+        def decorator(func: HandlerT) -> HandlerT:
+            inputs, outputs = input_schema, output_schema
+            if inputs is None or outputs is None:
+                hints = get_type_hints(func, include_extras=True)
+                first = next(iter(inspect.signature(func).parameters), None)
+                if inputs is None and first is not None and first in hints:
+                    inputs = TypeAdapter(hints[first])
+                if outputs is None and "return" in hints:
+                    outputs = TypeAdapter(hints["return"])
+            if inputs is None or outputs is None:
+                raise ValueError("RPC methods require both input and output schemas")
+            self.register_rpc(
+                name=name, version=version, input_schema=inputs, output_schema=outputs, execute=func
+            )
+            return func
+
+        return decorator
 
     def register_tool(
         self,
@@ -1065,8 +1122,13 @@ class Extension:
             registrations, shortcut registrations, and event subscriptions.
         """
 
-        await self._ensure_initialize_handlers_ran(params)
         capabilities = _mapping_or_empty(params.get("capabilities"))
+        # Ordinary agent and inline hosts cannot negotiate a runner RPC connection.
+        if "workspaceRpc" in capabilities:
+            capabilities = dict(capabilities)
+            del capabilities["workspaceRpc"]
+            params = {**params, "capabilities": capabilities}
+        metadata = await self._initialize_metadata(params)
         profiles_capability = _mapping_or_empty(capabilities.get("profiles"))
         if self._profiles and profiles_capability.get("remote") is not True:
             raise RuntimeError(
@@ -1074,10 +1136,8 @@ class Extension:
                 "daemon and runner (capabilities.profiles.remote is required)"
             )
         self._init_params = deepcopy(dict(params))
-        extension = params.get("extension")
-        extension_id = extension.get("id") if isinstance(extension, Mapping) else None
         result: dict[str, Any] = {
-            "name": self._metadata.get("name") or extension_id or "extension",
+            **metadata,
             "tools": [self._tool_to_json(registration) for registration in self._tools.values()],
             "commands": [
                 self._command_to_json(registration) for registration in self._command_registrations
@@ -1087,9 +1147,6 @@ class Extension:
             ],
             "subscriptions": self._subscriptions(),
         }
-        for key in ("version", "host"):
-            if value := self._metadata.get(key):
-                result[key] = value
         for key, registrations in (
             ("profiles", self._profiles),
             ("panelTemplates", self._panel_templates),
@@ -1098,6 +1155,15 @@ class Extension:
         ):
             if registrations:
                 result[key] = deepcopy(list(registrations.values()))
+        return result
+
+    async def _initialize_metadata(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        await self._ensure_initialize_handlers_ran(params)
+        extension = _mapping_or_empty(params.get("extension"))
+        result = {"name": self._metadata.get("name") or extension.get("id") or "extension"}
+        for key in ("version", "host"):
+            if value := self._metadata.get(key):
+                result[key] = value
         return result
 
     async def _ensure_initialize_handlers_ran(self, params: Mapping[str, Any]) -> None:

@@ -11,6 +11,7 @@ src/kodelet_sdk/      # SDK source
   api.py              # Extension registration/dispatch API
   context.py          # Tool/command/event context helpers
   runtime.py          # stdio JSON-RPC runtime
+  workspace_rpc.py    # Dedicated runner-only RPC for web plugins
   schemas.py          # Pydantic/JSON Schema bridge
   service.py          # Web plugin services (JSON-RPC lines over stdio)
   template.py         # Jinja2 rendering helper

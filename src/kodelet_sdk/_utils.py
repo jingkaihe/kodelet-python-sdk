@@ -2,10 +2,17 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
 from collections.abc import Awaitable, Mapping
 from typing import Any
 
 from pydantic import BaseModel
+
+
+def valid_rpc_method_name(name: object) -> bool:
+    return isinstance(name, str) and bool(
+        re.fullmatch(r"(?!rpc\.)[A-Za-z][A-Za-z0-9_.-]{0,127}", name)
+    )
 
 
 async def maybe_await(value: Any) -> Any:

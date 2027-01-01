@@ -246,6 +246,7 @@ Create an `Extension(name=..., version=...)`, then register synchronous or async
 | API | Purpose |
 | --- | --- |
 | `@ext.tool(...)` | Model-callable tool with an input schema |
+| `@ext.rpc(...)` | Runner method for a trusted web plugin, never a model tool |
 | `@ext.command(...)` | Slash command or recipe, with optional aliases |
 | `@ext.on(event, ...)` | Lifecycle handler, such as `session.start`, `tool.call`, or `agent.end` |
 | `@ext.on_initialize` | Config-driven registration hook run once during `extension.initialize` |
@@ -421,6 +422,47 @@ ext.register_panel_template(
 
 Put untrusted text on the page with `textContent`, never `innerHTML`. See [`examples/changes`](examples/changes) for a working card and panel, and [the Kodelet reference](https://github.com/jingkaihe/kodelet/blob/main/docs/extension-design.md#panel-templates) for limits and the panel API.
 
+### Runner RPC for web plugins
+
+With Kodelet 0.11.0 or later, a [workspace panel](https://github.com/jingkaihe/kodelet/blob/main/docs/web-plugins/README.md#call-a-runner-extension) can call a Python extension on the selected runner without starting a model turn. For example, put this in an executable `extensions/info/kodelet-extension-info` in a global plugin on the runner:
+
+```python
+#!/usr/bin/env -S uv run --script
+# /// script
+# dependencies = ["kodelet-sdk>=0.11"]
+# ///
+from pathlib import Path
+
+from kodelet_sdk import BaseModel, Extension, RPCContext
+
+ext = Extension()
+
+
+class Empty(BaseModel, extra="forbid"):
+    pass
+
+
+@ext.rpc("workspace.name", version=1)
+def workspace_name(_input: Empty, ctx: RPCContext) -> str:
+    return Path(ctx.cwd).name
+
+
+if __name__ == "__main__":
+    ext.run_sync()
+```
+
+The decorator infers both schemas from annotations, or accepts `input_schema=` and `output_schema=` as Pydantic models or `TypeAdapter` instances. For explicit registration, use `ext.register_rpc(name=..., version=..., input_schema=..., output_schema=..., execute=...)`. Both directions are validated. Return one JSON value or a Pydantic model, not a tool result.
+
+In the web plugin's `plugin.json`, bind the exact global plugin extension ID, contract version (independent of package versions) and allowed methods:
+
+```json
+{"runnerRpc": {"extension": "owner@repo/info", "version": 1, "methods": ["workspace.name"]}}
+```
+
+In a component, get `const workspace = api.useWorkspace()`. When `workspace?.runner` exists, call `await workspace.runner.call("workspace.name", {})` from an event handler. The daemon needs authenticated web access and administrator approval. Only terminal users and administrators can call the methods, but they can do so without your UI. Validate inputs and restrict paths to the workspace. The runner must allow the global plugin; a local extension or executable on `PATH` won't do.
+
+Only the dedicated runner process advertises RPC methods. It runs initialization hooks, but not agent lifecycle handlers. `RPCContext` provides `cwd`, `runner_id`, `conversation_id` (`None` for drafts), `user_id`, `roles`, `plugin` and read-only extension `config`. Use `ctx.cwd`, not a directory supplied by the caller. There are no UI or background APIs. Respect cancellation, the 30-second deadline and 1 MiB limit including envelopes. Invalid inputs and handler failures return generic errors; even `HostRPCError` cannot expose handler details.
+
 ### Extensions in the server
 
 An extension normally runs beside a workspace. With Kodelet 0.10.0 or later, one that needs only Kodelet's own data can run in the server instead, once for every conversation:
@@ -485,7 +527,7 @@ class ReviewInput(BaseModel):
 assert render_template("Review {{ target }}", {"target": "main"}) == "Review main"
 ```
 
-Pydantic schemas validate inputs before handlers run and generate JSON Schema for the host. Invalid command inputs return `{"action": "pass"}`. Raw JSON Schema mappings are also accepted, but do not perform local input validation.
+Pydantic schemas validate inputs before handlers run and generate JSON Schema for the host. Invalid command inputs return `{"action": "pass"}`. Tools and commands also accept raw JSON Schema mappings, but these do not perform local input validation.
 
 ## Context helpers
 
@@ -574,9 +616,9 @@ await ctx.ui.set_widget("status", None)  # Remove the widget.
 ## Runtime behavior
 
 - Requests run concurrently. Cancellation or disconnection raises `asyncio.CancelledError` in async handlers; late request-scoped UI calls and updates are rejected.
-- `session.end` handlers run once: when the host sends the event, or else when it disconnects. After a disconnect they have one second, and UI helpers do nothing.
+- In agent sessions, `session.end` handlers run once: when the host sends the event, or else when it disconnects. After a disconnect they have one second, and UI helpers do nothing.
 - `print()` writes to stderr while an extension runs, since stdout carries the protocol.
-- A handler can raise `HostRPCError({"code": ..., "message": ...})` to choose the error code sent to Kodelet.
+- Outside runner RPC, a handler can raise `HostRPCError({"code": ..., "message": ...})` to choose the error code sent to Kodelet.
 - Persistent widgets and surfaces can outlive the handler that opened them, but remain scoped to their conversation.
 - ACP messages are limited to 64 MiB each. Pipe failures and oversized messages fail pending requests and stop the subprocess.
 
