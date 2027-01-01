@@ -28,7 +28,17 @@ class _StdioRequestState:
         self.task: asyncio.Task[None] | None = None
         self.active = True
         self.terminal_valid = True
+        self.handler_cancelled = False
+        self.handler_done = False
         self._write_guard = threading.Lock()
+
+    def cancel_handler(self) -> None:
+        """Stop a workspace handler once, leaving the request open for its reply."""
+
+        # After the handler is done its reply is on the way, so a late cancel must not drop it.
+        if self.task is not None and not (self.handler_cancelled or self.handler_done):
+            self.handler_cancelled = True
+            self.task.cancel()
 
     async def cancel(self) -> None:
         await asyncio.to_thread(self._mark_cancelled)
@@ -339,7 +349,11 @@ class ExtensionMessageDispatcher:
             params = message.get("params")
             if isinstance(params, Mapping) and isinstance(params.get("id"), int | str):
                 state = self._request_states.get(params["id"])
-                if state is not None:
+                if state is not None and self._workspace_rpc is not None:
+                    # The runner keeps a cancelled workspace call open until the handler
+                    # stops and _dispatch_request replies.
+                    state.cancel_handler()
+                elif state is not None:
                     await state.cancel()
                     await self._host_client.finish_request(state, asyncio.CancelledError())
             return
@@ -538,10 +552,18 @@ async def _dispatch_request(
                 request_client,
                 lambda: dispatch(message),
             )
+        except asyncio.CancelledError:
+            if not state.handler_cancelled:
+                raise
         except Exception as exc:
             # A handler may raise HostRPCError to choose the code sent to Kodelet.
             code = exc.code if isinstance(exc, HostRPCError) else _SERVER_ERROR
             response["error"] = {"code": code or _SERVER_ERROR, "message": str(exc)}
+        state.handler_done = True
+        if state.handler_cancelled:
+            # Replaces any late result or error of a handler that swallowed the cancellation.
+            response.pop("result", None)
+            response["error"] = {"code": _SERVER_ERROR, "message": "Extension request cancelled"}
         should_respond = state.active
         await host_client.finish_request(state)
         if should_respond:

@@ -1688,7 +1688,9 @@ class RpcTestClient:
         return self._next_id
 
     async def call(self, method: str, params: Any) -> Any:
-        request_id = self.send(method, params)
+        return await self.receive(self.send(method, params))
+
+    async def receive(self, request_id: int) -> Any:
         while True:
             response = await self._server_writer.read_frame()
             if response.get("method"):
@@ -1922,30 +1924,127 @@ async def test_workspace_config_belongs_to_one_stdio_connection() -> None:
             assert await client.call("extension.rpc.execute", RPC_CALL) == n
 
 
-async def test_rpc_cancels_without_late_reply_and_preserves_json_values() -> None:
+async def test_rpc_preserves_json_values() -> None:
     ext = Extension()
-    started, cancelled = asyncio.Event(), asyncio.Event()
 
     @ext.rpc("files.list", version=2, input_schema=TypeAdapter(Any), output_schema=TypeAdapter(Any))
     async def echo(value: Any, _ctx: RPCContext) -> Any:
-        if value == "wait":
-            started.set()
-            try:
-                await asyncio.Future()
-            finally:
-                cancelled.set()
         return object() if value == "invalid" else value
 
     async with _stdio(ext) as client:
         await client.call("extension.initialize", RPC_INIT)
-        slow = client.send("extension.rpc.execute", {**RPC_CALL, "input": "wait"})
-        await asyncio.wait_for(started.wait(), 2)
-        client.notify("$/cancelRequest", {"id": slow})
-        await asyncio.wait_for(cancelled.wait(), 2)
         with pytest.raises(HostRPCError, match="Workspace RPC failed"):
             await client.call("extension.rpc.execute", {**RPC_CALL, "input": "invalid"})
         for value in (None, False, "", [], {"nested": None}):
             assert await client.call("extension.rpc.execute", {**RPC_CALL, "input": value}) == value
+
+
+class _SlowRPC:
+    """Row 1 waits for a cancellation and then for ``release``; other rows return at once."""
+
+    def __init__(self, *, swallow: bool = False) -> None:
+        self.ext = Extension()
+        self.started, self.cleaning, self.release = (asyncio.Event() for _ in range(3))
+        self.cleaned = False
+
+        @self.ext.rpc("files.list", version=2)
+        async def rows(value: _Rows, _ctx: RPCContext) -> _Rows:
+            if value.n == 1:
+                try:
+                    await self.wait()
+                except asyncio.CancelledError:
+                    if not swallow:
+                        raise
+            return value
+
+    async def wait(self) -> None:
+        self.started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            self.cleaning.set()
+            await self.release.wait()
+            self.cleaned = True
+
+    async def cancel(self, client: RpcTestClient, request_id: int) -> None:
+        await asyncio.wait_for(self.started.wait(), 2)
+        client.notify("$/cancelRequest", {"id": request_id})
+        await asyncio.wait_for(self.cleaning.wait(), 2)
+
+
+async def _expect_cancelled(client: RpcTestClient, request_id: int) -> None:
+    with pytest.raises(HostRPCError, match=r"^Extension request cancelled$") as exc:
+        await client.receive(request_id)
+    assert exc.value.code == -32000
+
+
+# These tests rely on RpcTestClient rejecting a reply to any request but the one it waits for.
+@pytest.mark.parametrize("swallow", [False, True], ids=["cleanup", "swallowed"])
+async def test_rpc_cancel_replies_once_after_the_handler_stops(swallow: bool) -> None:
+    slow, quick = _SlowRPC(swallow=swallow), {**RPC_CALL, "input": {"n": 2}}
+    async with _stdio(slow.ext) as client:
+        await client.call("extension.initialize", RPC_INIT)
+        request_id = client.send("extension.rpc.execute", RPC_CALL)
+        await slow.cancel(client, request_id)
+        client.notify("$/cancelRequest", {"id": request_id})  # Must not interrupt the cleanup.
+        assert await client.call("extension.rpc.execute", quick) == {"n": 2}
+        assert not slow.cleaned
+        slow.release.set()
+        await _expect_cancelled(client, request_id)
+        assert slow.cleaned
+        assert await client.call("extension.rpc.execute", quick) == {"n": 2}
+
+
+async def test_rpc_cancelled_initialize_replies_after_its_hook_stops() -> None:
+    slow = _SlowRPC()
+    slow.ext.on_initialize(lambda _params: slow.wait())
+    async with _stdio(slow.ext) as client:
+        request_id = client.send("extension.initialize", RPC_INIT)
+        await slow.cancel(client, request_id)
+        await client.expect_error("extension.rpc.execute", RPC_CALL, -32602)
+        slow.release.set()
+        await _expect_cancelled(client, request_id)
+        await client.expect_error("extension.rpc.execute", RPC_CALL, -32602)
+
+
+@pytest.mark.parametrize("operation", ["reuse", "close"])
+async def test_rpc_cancelled_request_never_replies_after_reuse_or_close(operation: str) -> None:
+    slow, quick = _SlowRPC(swallow=True), {**RPC_CALL, "input": {"n": 2}}
+    async with _stdio(slow.ext) as client:
+        await client.call("extension.initialize", RPC_INIT)
+        request_id = client.send("extension.rpc.execute", RPC_CALL)
+        await slow.cancel(client, request_id)
+        if operation == "reuse":
+            client._next_id = request_id - 1
+            for _ in range(2):
+                assert await client.call("extension.rpc.execute", quick) == {"n": 2}
+    assert not client._server_writer._buffer
+
+
+async def test_rpc_cancel_after_the_handler_finished_keeps_its_reply() -> None:
+    sending, release = asyncio.Event(), asyncio.Event()
+    replies: list[Mapping[str, Any]] = []
+
+    async def send(message: Mapping[str, Any]) -> None:
+        sending.set()
+        await release.wait()
+        replies.append(message)
+
+    dispatcher = ExtensionMessageDispatcher(
+        _SlowRPC().ext, StdioHostRPCClient(send_message=send), installed=True
+    )
+    try:
+        await dispatcher.handle_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "extension.initialize", "params": RPC_INIT}
+        )
+        await asyncio.wait_for(sending.wait(), 2)
+        cancel = {"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": 1}}
+        await asyncio.wait_for(dispatcher.handle_message(cancel), 2)
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*dispatcher._pending_tasks), 2)
+    finally:
+        await dispatcher.close()
+    assert [(reply["id"], "result" in reply) for reply in replies] == [(1, True)]
 
 
 async def _settle_event_loop() -> None:
