@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -108,7 +109,8 @@ async def test_runner_requires_literal_grant_and_keeps_uncaught_errors_private()
     ]
 
 
-async def test_runner_window_refills_out_of_order_without_a_total_call_cap() -> None:
+@pytest.mark.parametrize("duplicate", [False, True])
+async def test_runner_window_refills_out_of_order_without_a_total_call_cap(duplicate: bool) -> None:
     service = Service()
 
     @service.method("many")
@@ -119,17 +121,33 @@ async def test_runner_window_refills_out_of_order_without_a_total_call_cap() -> 
     values = list(range(1, 41))
     error = b'{"jsonrpc":"2.0","id":"1:3","error":{"code":-32000,"message":"busy"}}\n'
     request = call("many", input=values, context={**BOUND, "runnerConcurrency": 2})
-    replies = await exchange(
-        service,
-        request + b"".join(error if i == 3 else runner_result(i, i) for i in values[1:])
-        + runner_result(1, "last"),
-    )
-    assert replies[:-1] == [runner_request(i, i) for i in values]
-    assert outcome(replies[-1]) == ["last", 2, "busy", *values[3:]]
-
-    duplicate = await exchange(service, request + runner_result(2, True) + runner_result(2, False))
-    assert duplicate[:-1] == [runner_request(i, i) for i in (1, 2, 3)]
-    assert outcome(duplicate[-1]) == ["failed", True, *(["failed"] * 38)]
+    # A preloaded stream can reply to calls that haven't been issued yet.
+    # Hold call 1 open and answer each subsequent call as the daemon receives it.
+    daemon, child = socket.socketpair()
+    reader, writer = await asyncio.open_connection(sock=daemon)
+    with child, child.makefile("rb") as source, child.makefile("wb") as output:
+        task = asyncio.create_task(service.run(source, output))
+        try:
+            async with asyncio.timeout(5):
+                writer.write(request)
+                assert json.loads(await reader.readline()) == runner_request(1, 1)
+                for i in values[1:]:
+                    assert json.loads(await reader.readline()) == runner_request(i, i)
+                    if duplicate and i == 3:
+                        writer.write(runner_result(2, False))
+                        break
+                    writer.write(error if i == 3 else runner_result(i, i))
+                else:
+                    writer.write(runner_result(1, "last"))
+                result = outcome(json.loads(await reader.readline()))
+                if duplicate:
+                    assert result == ["failed", 2, *(["failed"] * 38)]
+                else:
+                    assert result == ["last", 2, "busy", *values[3:]]
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            await task
 
 
 @pytest.mark.parametrize("fail", [False, True])
