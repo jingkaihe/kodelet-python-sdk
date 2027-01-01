@@ -17,6 +17,7 @@ import sqlite3
 import sys
 import traceback
 import unicodedata
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import redirect_stdout
 from dataclasses import dataclass
@@ -25,14 +26,17 @@ from typing import Any, TypeVar
 
 from pydantic import ValidationError
 
-from ._utils import maybe_await, to_plain
-from .runtime import BinaryReader, BinaryWriter
+from ._utils import maybe_await, to_plain, valid_rpc_method_name
+from .runtime import BinaryReader, BinaryWriter, _write_and_flush
 from .schemas import SchemaAdapter, SchemaLike, infer_schema_from_callable
 
 _MAX_MESSAGE_BYTES = 1 << 20
 _CALL_TIMEOUT_SEC = 30
 _PLUGIN_NAME = re.compile(r"[a-z][a-z0-9-]{0,63}")
-_METHOD_NAME = re.compile(r"(?!rpc\.)[A-Za-z][A-Za-z0-9_.-]{0,127}")
+_RUNNER_ERRORS = frozenset({
+    "invalid_input", "forbidden", "stale_target", "unavailable", "incompatible",
+    "busy", "too_large", "timeout", "cancelled", "failed",
+})
 
 HandlerT = TypeVar("HandlerT", bound=Callable[..., Any])
 
@@ -64,12 +68,172 @@ class ConflictError(ServiceError):
         super().__init__(-32009, text if 0 < len(text.encode()) <= 512 else "Conflict")
 
 
+class RunnerError(RuntimeError):
+    """A runner call failed. Inspect ``code`` in the service; never retry automatically."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class _UndrainedExchange(Exception):
+    """A blocked pipe operation cannot be cancelled. Never reuse this stream."""
+
+
+def _runner_request(request_id: str, method: str, value: Any) -> bytes:
+    if not valid_rpc_method_name(method):
+        raise RunnerError("invalid_input")
+    try:
+        body = _encode({
+            "jsonrpc": "2.0", "id": request_id, "method": "rpc.runner.call",
+            "params": {"method": method, "input": to_plain(value, exclude_none=False)},
+        })
+    except Exception:
+        raise RunnerError("invalid_input") from None
+    if len(body) > _MAX_MESSAGE_BYTES:
+        raise RunnerError("too_large")
+    return body + b"\n"
+
+
+def _runner_reply(frame: bytes | None) -> dict[str, Any]:
+    if not frame or len(frame) > _MAX_MESSAGE_BYTES:
+        raise ValueError
+    reply = json.loads(frame.decode("utf-8"))
+    if not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0":
+        raise ValueError
+    if reply.keys() == {"jsonrpc", "id", "result"}:
+        return reply
+    error = reply.get("error")
+    if (
+        reply.keys() == {"jsonrpc", "id", "error"}
+        and isinstance(error, dict)
+        and error.get("code") == -32000
+        and error.get("message") in _RUNNER_ERRORS
+    ):
+        return reply
+    raise ValueError
+
+
+class ServiceRunner:
+    """Access to the selected workspace for one bound service request only."""
+
+    def __init__(
+        self, outer: str, limit: int, source: BinaryReader, output: BinaryWriter, deadline: float,
+    ) -> None:
+        self._outer = outer
+        self._limit = limit
+        self._source = source
+        self._output = output
+        self._deadline = deadline
+        self._sequence = 0
+        self._closed = False
+        self._queued: deque[tuple[str, Any, asyncio.Future[Any]]] = deque()
+        self._pending: dict[str, asyncio.Future[Any]] = {}
+        self._outgoing: deque[bytes] = deque()
+        self._reader: asyncio.Task[None] | None = None
+        self._writer: asyncio.Task[None] | None = None
+
+    async def call(self, method: str, input: Any) -> Any:
+        """Call a bound runner method and return its JSON result.
+
+        Args:
+            method: Exact method name approved in the plugin's ``runnerRpc``.
+            input: JSON value or Pydantic model for that method.
+
+        Independent calls may overlap. Await all work before returning; calls
+        share the service deadline. Raises :class:`RunnerError` on failure.
+        """
+
+        if self._closed:
+            raise RunnerError("stale_target")
+        future = asyncio.get_running_loop().create_future()
+        self._queued.append((method, input, future))
+        self._flush()
+        return await future
+
+    def _flush(self) -> None:
+        while self._queued and len(self._pending) < self._limit:
+            method, value, future = self._queued.popleft()
+            if future.cancelled():
+                continue
+            if asyncio.get_running_loop().time() >= self._deadline:
+                future.set_exception(RunnerError("timeout"))
+                continue
+            request_id = f"{self._outer}:{self._sequence + 1}"
+            try:
+                frame = _runner_request(request_id, method, value)
+            except RunnerError as exc:
+                future.set_exception(exc)
+                continue
+            self._sequence += 1
+            self._pending[request_id] = future
+            self._outgoing.append(frame)
+
+        # One reader and one ordered writer. Waiting for a large write before
+        # reading can deadlock if the daemon is itself writing a large reply.
+        if self._outgoing and (self._writer is None or self._writer.done()):
+            self._writer = asyncio.create_task(self._write_requests())
+        if self._pending and (self._reader is None or self._reader.done()):
+            self._reader = asyncio.create_task(self._read_replies())
+
+    async def _write_requests(self) -> None:
+        try:
+            while self._outgoing:
+                await asyncio.to_thread(_write_and_flush, self._output, self._outgoing.popleft())
+        except Exception:
+            self._fail()
+
+    async def _read_replies(self) -> None:
+        try:
+            while self._pending:
+                reply = _runner_reply(await asyncio.to_thread(_read_frame, self._source))
+                future = self._pending.pop(reply["id"])
+                if not future.done():
+                    if "error" in reply:
+                        future.set_exception(RunnerError(reply["error"]["message"]))
+                    else:
+                        future.set_result(reply["result"])
+                self._flush()
+        except Exception:
+            # Unknown or repeated IDs make further correlation unsafe.
+            self._fail()
+
+    def _stop_queue(self, code: str) -> None:
+        self._closed = True
+        while self._queued:
+            _, _, future = self._queued.popleft()
+            if not future.done():
+                future.set_exception(RunnerError(code))
+
+    def _fail(self, code: str = "failed") -> None:
+        self._stop_queue(code)
+        for future in self._pending.values():
+            if not future.done():
+                future.set_exception(RunnerError(code))
+        self._pending.clear()
+
+    async def _close(self) -> None:
+        # Revoke first, then drain sent calls (including cancelled waiters)
+        # before the outer request loop can consume another line.
+        self._stop_queue("stale_target")
+        tasks = [task for task in (self._writer, self._reader) if task and not task.done()]
+        if tasks:
+            remaining = self._deadline - asyncio.get_running_loop().time()
+            _, pending = await asyncio.wait(tasks, timeout=max(0, remaining))
+            if pending:
+                self._fail("timeout")
+                for task in pending:
+                    task.cancel()
+                raise _UndrainedExchange
+
+
 @dataclass(frozen=True)
 class ServiceContext:
     """The caller, as verified by Kodelet, and where this plugin keeps its data.
 
     ``project_id`` is set when the browser selected a project that the caller
     can read. All users and later versions of the plugin share ``data_dir``.
+    ``runner`` is present only on workspace-bound calls (Kodelet 0.11+).
     """
 
     plugin: str
@@ -77,6 +241,7 @@ class ServiceContext:
     roles: tuple[str, ...]
     project_id: str | None
     data_dir: Path
+    runner: ServiceRunner | None = None
 
 
 @dataclass(frozen=True)
@@ -127,7 +292,7 @@ class Service:
             ValueError: If the name is invalid or already registered.
         """
 
-        if not _METHOD_NAME.fullmatch(name):
+        if not valid_rpc_method_name(name):
             raise ValueError(f"Invalid service method name: {name}")
         if name in self._methods:
             raise ValueError(f"Duplicate service method: {name}")
@@ -161,16 +326,19 @@ class Service:
         output = writer or sys.stdout.buffer
         with redirect_stdout(sys.stderr):
             while (frame := await asyncio.to_thread(_read_frame, source)) is not None:
-                reply = await self._respond(frame, plugin, data_dir)
-                output.write(reply + b"\n")
-                output.flush()
+                reply = await self._respond(frame, plugin, data_dir, source, output)
+                if reply is None:
+                    return
+                _write_and_flush(output, reply + b"\n")
 
     def run_sync(self) -> None:
         """Run the service from ``if __name__ == "__main__"`` code."""
 
         asyncio.run(self.run())
 
-    async def _respond(self, frame: bytes, plugin: str, data_dir: Path) -> bytes:
+    async def _respond(
+        self, frame: bytes, plugin: str, data_dir: Path, source: BinaryReader, output: BinaryWriter,
+    ) -> bytes | None:
         if len(frame) > _MAX_MESSAGE_BYTES:
             return _failure(None, -32600, "Request too large")
         try:
@@ -186,12 +354,26 @@ class Service:
             return _failure(None, -32600, "Invalid request")
         request_id, name = request["id"], request["method"]
         try:
-            async with asyncio.timeout(_CALL_TIMEOUT_SEC):
-                result = await self._call(name, request.get("params"), plugin, data_dir)
+            params = request.get("params")
+            if not isinstance(params, dict):
+                raise ServiceError(-32602, "Invalid params")
+            deadline = asyncio.get_running_loop().time() + _CALL_TIMEOUT_SEC
+            ctx = _context(
+                params.get("context"), plugin, data_dir,
+                lambda limit: ServiceRunner(request_id, limit, source, output, deadline),
+            )
+            try:
+                async with asyncio.timeout_at(deadline):
+                    result = await self._call(name, params.get("input", {}), ctx)
+            finally:
+                if ctx.runner is not None:
+                    await ctx.runner._close()
             reply = _encode({"jsonrpc": "2.0", "id": request_id, "result": result})
             if len(reply) <= _MAX_MESSAGE_BYTES:
                 return reply
             print(f"{name}: the reply exceeds 1 MiB", file=sys.stderr)
+        except _UndrainedExchange:
+            return None
         except ServiceError as exc:
             return _failure(request_id, exc.code, str(exc))
         except Exception:
@@ -199,15 +381,12 @@ class Service:
             traceback.print_exc()
         return _failure(request_id, -32603, "Internal error")
 
-    async def _call(self, name: str, params: Any, plugin: str, data_dir: Path) -> Any:
-        if not isinstance(params, dict):
-            raise ServiceError(-32602, "Invalid params")
-        ctx = _context(params.get("context"), plugin, data_dir)
+    async def _call(self, name: str, input: Any, ctx: ServiceContext) -> Any:
         method = self._methods.get(name)
         if method is None:
             raise ServiceError(-32601, "Method not found")
         try:
-            value = method.schema.validate(params.get("input", {}))
+            value = method.schema.validate_value(input)
         except ValidationError:
             raise ServiceError(-32602, "Invalid input") from None
         return to_plain(await maybe_await(method.handler(value, ctx)), exclude_none=False)
@@ -307,18 +486,25 @@ def _environment() -> tuple[str, Path]:
     return plugin, data_dir
 
 
-def _context(value: Any, plugin: str, data_dir: Path) -> ServiceContext:
+def _context(
+    value: Any, plugin: str, data_dir: Path, runner: Callable[[int], ServiceRunner],
+) -> ServiceContext:
     value = value if isinstance(value, Mapping) else {}
     roles, project_id = value.get("roles"), value.get("projectId")
+    limit = value.get("runnerConcurrency", 1)
     if (
         value.get("plugin") != plugin
         or not _is_identifier(value.get("userId"))
         or not isinstance(roles, list)
         or not all(_is_identifier(role) for role in roles)
         or ("projectId" in value and not _is_identifier(project_id))
+        or type(limit) is not int or not 0 < limit < 2**53
     ):
         raise ForbiddenError
-    return ServiceContext(plugin, value["userId"], tuple(roles), project_id, data_dir)
+    return ServiceContext(
+        plugin, value["userId"], tuple(roles), project_id, data_dir,
+        runner(limit) if value.get("runner") is True else None,
+    )
 
 
 def _is_control(char: str) -> bool:
@@ -376,8 +562,10 @@ __all__ = [
     "ConflictError",
     "ForbiddenError",
     "KeyValueStore",
+    "RunnerError",
     "Service",
     "ServiceContext",
     "ServiceDatabase",
     "ServiceError",
+    "ServiceRunner",
 ]

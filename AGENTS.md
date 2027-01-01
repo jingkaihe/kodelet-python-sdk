@@ -48,7 +48,7 @@ uv run -- ruff check && uv run -- ty check && uv run -- pytest -q && uv build
 
 Generated build artifacts under `dist/`, virtualenvs, caches, and `__pycache__` should not be committed.
 
-Run the real-host gate with `KODELET_TEST_BINARY=/absolute/path/to/kodelet uv run -- pytest -q -s tests/test_host_integration.py`. It requires Kodelet `0.10.0` or newer and local `git`, `rg`, and `fd` binaries, uses isolated state and a deterministic local model endpoint (no provider credentials), and stops its daemons on exit. It works in a temporary folder in your home directory, because resuming a session fails under macOS's `/var` link. Without the binary variable, these tests are skipped.
+Run the real-host gate with `KODELET_TEST_BINARY=/absolute/path/to/kodelet uv run -- pytest -q -s tests/test_host_integration.py`. It requires Kodelet `0.10.0` or newer (`0.11.0` for direct and service-bound runner RPC) and local `git`, `rg`, and `fd` binaries, uses isolated state and a deterministic local model endpoint (no provider credentials), and stops its daemons on exit. It works in a temporary folder in your home directory, because resuming a session fails under macOS's `/var` link. Without the binary variable, these tests are skipped.
 
 ## Releases
 

@@ -36,11 +36,14 @@ class SchemaAdapter:
         return dict(_DEFAULT_JSON_SCHEMA)
 
     def validate(self, value: Any) -> Any:
-        if self._adapter is None:
-            if isinstance(self._schema, Mapping):
-                return value
-            return {} if value is None else value
-        return self._adapter.validate_python({} if value is None else value)
+        if value is None and not isinstance(self._schema, Mapping):
+            value = {}
+        return self.validate_value(value)
+
+    def validate_value(self, value: Any) -> Any:
+        """Validate one JSON value, preserving an explicit null."""
+
+        return self._adapter.validate_python(value) if self._adapter is not None else value
 
 
 def infer_schema_from_callable(func: Any) -> SchemaLike:

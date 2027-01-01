@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -15,13 +16,16 @@ from kodelet_sdk import BaseModel, Field
 from kodelet_sdk.service import (
     ConflictError,
     ForbiddenError,
+    RunnerError,
     Service,
     ServiceContext,
     ServiceDatabase,
+    ServiceRunner,
 )
 
 LIMIT = 1 << 20
 CALLER = {"plugin": "notebook", "userId": "issuer|ada", "roles": ["user"], "projectId": "sky"}
+BOUND = {**CALLER, "runner": True}
 
 
 class NameInput(BaseModel):
@@ -55,6 +59,152 @@ async def exchange(service: Service, data: bytes) -> list[dict[str, Any]]:
 
 def outcome(reply: dict[str, Any]) -> Any:
     return reply["error"]["code"] if "error" in reply else reply["result"]
+
+
+def runner_result(sequence: int, value: Any) -> bytes:
+    reply = {"jsonrpc": "2.0", "id": f"1:{sequence}", "result": value}
+    return json.dumps(reply, separators=(",", ":")).encode() + b"\n"
+
+
+def runner_request(sequence: int, value: Any) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0", "id": f"1:{sequence}", "method": "rpc.runner.call",
+        "params": {"method": "files.read", "input": value},
+    }
+
+
+async def read(runner: ServiceRunner, value: Any) -> Any:
+    try:
+        return await runner.call("files.read", value)
+    except RunnerError as exc:
+        return exc.code
+
+
+async def test_runner_requires_literal_grant_and_keeps_uncaught_errors_private() -> None:
+    service = Service()
+
+    @service.method("read")
+    async def handle(input: Any, ctx: ServiceContext) -> Any:
+        if ctx.runner is None:
+            return "unbound"
+        return await ctx.runner.call("files.read", input)
+
+    error = b'{"jsonrpc":"2.0","id":"1:1","error":{"code":-32000,"message":"forbidden"}}\n'
+    replies = await exchange(
+        service,
+        b"".join(
+            call("read", input={"runner": True}, context={**CALLER, "runner": grant})
+            for grant in (None, False, 1, "true", {})
+        )
+        + call("read", context=BOUND, input={"path": "one"}) + error
+        + call("read", context=BOUND, input=None) + runner_result(1, None),
+    )
+    assert [outcome(reply) for reply in replies[:5]] == ["unbound"] * 5
+    assert replies[5:] == [
+        runner_request(1, {"path": "one"}),
+        {"jsonrpc": "2.0", "id": "1", "error": {"code": -32603, "message": "Internal error"}},
+        runner_request(1, None),
+        {"jsonrpc": "2.0", "id": "1", "result": None},
+    ]
+
+
+async def test_runner_window_refills_out_of_order_without_a_total_call_cap() -> None:
+    service = Service()
+
+    @service.method("many")
+    async def many(inputs: list[int], ctx: ServiceContext) -> list[Any]:
+        assert ctx.runner is not None
+        return await asyncio.gather(*(read(ctx.runner, i) for i in inputs))
+
+    values = list(range(1, 41))
+    error = b'{"jsonrpc":"2.0","id":"1:3","error":{"code":-32000,"message":"busy"}}\n'
+    request = call("many", input=values, context={**BOUND, "runnerConcurrency": 2})
+    replies = await exchange(
+        service,
+        request + b"".join(error if i == 3 else runner_result(i, i) for i in values[1:])
+        + runner_result(1, "last"),
+    )
+    assert replies[:-1] == [runner_request(i, i) for i in values]
+    assert outcome(replies[-1]) == ["last", 2, "busy", *values[3:]]
+
+    duplicate = await exchange(service, request + runner_result(2, True) + runner_result(2, False))
+    assert duplicate[:-1] == [runner_request(i, i) for i in (1, 2, 3)]
+    assert outcome(duplicate[-1]) == ["failed", True, *(["failed"] * 38)]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+async def test_runner_expires_on_exit_drops_queued_work_and_drains_pending(fail: bool) -> None:
+    service = Service()
+    saved: list[ServiceRunner] = []
+    tasks: list[asyncio.Task[Any]] = []
+
+    @service.method("early")
+    async def early(_input: Any, ctx: ServiceContext) -> bool:
+        assert ctx.runner is not None
+        saved.append(ctx.runner)
+        for value in (None, False):
+            tasks.append(asyncio.create_task(read(ctx.runner, value)))
+        await asyncio.sleep(0)
+        if fail:
+            raise ForbiddenError
+        return True
+
+    @service.method("reuse")
+    async def reuse(_input: Any, ctx: ServiceContext) -> list[Any]:
+        assert ctx.runner is not None
+        return [*await asyncio.gather(*tasks), await read(saved[0], "old"),
+                await read(ctx.runner, "new")]
+
+    replies = await exchange(
+        service,
+        call("early", context=BOUND) + runner_result(1, "drained")
+        + call("reuse", context=BOUND) + runner_result(1, False),
+    )
+    assert replies[0] == runner_request(1, None)
+    assert outcome(replies[1]) == (-32003 if fail else True)
+    assert replies[2] == runner_request(1, "new")
+    assert outcome(replies[3]) == ["drained", "stale_target", "stale_target", False]
+
+
+async def test_runner_rejects_bad_input_without_skipping_ids_and_counts_utf8_bytes() -> None:
+    service = Service()
+    room = LIMIT - len(json.dumps(runner_request(1, ""), separators=(",", ":")))
+    text = "é" * (room // 2) + "x" * (room % 2)
+
+    @service.method("probe")
+    async def probe(_input: Any, ctx: ServiceContext) -> list[Any]:
+        assert ctx.runner is not None
+        with pytest.raises(RunnerError, match="invalid_input"):
+            await ctx.runner.call("rpc.reserved", {})
+        return [await read(ctx.runner, value) for value in (object(), text + "!", text)]
+
+    replies = await exchange(service, call("probe", context=BOUND) + runner_result(1, []))
+    assert replies[0] == runner_request(1, text)
+    assert outcome(replies[1]) == ["invalid_input", "too_large", []]
+
+
+async def test_invalid_runner_replies_close_the_exchange() -> None:
+    service = Service()
+
+    @service.method("probe")
+    async def probe(_input: Any, ctx: ServiceContext) -> list[Any]:
+        assert ctx.runner is not None
+        return [await read(ctx.runner, 1), await read(ctx.runner, 2)]
+
+    bad = [
+        runner_result(2, True),
+        b'{"jsonrpc":"2.0","id":"1:1"}\n',
+        b'{"jsonrpc":"1.0","id":"1:1","result":1}\n',
+        b'{"jsonrpc":"2.0","id":"1:1","result":true,"error":null}\n',
+        b'{"jsonrpc":"2.0","id":"1:1","error":{"code":-32003,"message":"forbidden"}}\n',
+        b'{"jsonrpc":"2.0","id":"1:1","error":{"code":-32000,"message":"private"}}\n',
+        b"bad\n", runner_result(1, "x" * LIMIT), runner_result(1, True).rstrip(b"\n"),
+    ]
+    replies = await exchange(service, b"".join(call("probe", context=BOUND) + r for r in bad))
+    assert replies == [
+        runner_request(1, 1),
+        {"jsonrpc": "2.0", "id": "1", "result": ["failed", "stale_target"]},
+    ] * len(bad)
 
 
 async def test_methods_receive_validated_input_and_the_verified_caller(
@@ -136,6 +286,9 @@ async def test_only_public_errors_reach_the_caller(capsys: pytest.CaptureFixture
         {"roles": [""]},
         {"projectId": ""},
         {"projectId": None},
+        {"runnerConcurrency": 0},
+        {"runnerConcurrency": True},
+        {"runnerConcurrency": 1.5},
     ],
 )
 async def test_invalid_identities_are_forbidden(changes: dict[str, Any]) -> None:
@@ -190,6 +343,33 @@ async def test_slow_calls_are_cancelled(monkeypatch: pytest.MonkeyPatch) -> None
 
     replies = await asyncio.wait_for(exchange(service, call("wait")), timeout=5)
     assert outcome(replies[0]) == -32603
+
+
+async def test_runner_deadline_does_not_lend_a_blocked_read_to_the_next_caller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("kodelet_sdk.service._CALL_TIMEOUT_SEC", 0.05)
+    service = Service()
+    unblock = threading.Event()
+
+    class Blocked(io.BytesIO):
+        def readline(self, size: int | None = -1, /) -> bytes:
+            if self.tell():
+                unblock.wait(2)
+            return super().readline(size)
+
+    @service.method("read")
+    async def handle(_input: Any, ctx: ServiceContext) -> Any:
+        assert ctx.runner is not None
+        return await ctx.runner.call("files.read", {})
+
+    source = Blocked(call("read", context=BOUND) + runner_result(1, True) + call("next"))
+    output = io.BytesIO()
+    try:
+        await asyncio.wait_for(service.run(source, output), 1)
+        assert json.loads(output.getvalue()) == runner_request(1, {})
+    finally:
+        unblock.set()
 
 
 def test_method_names_are_checked() -> None:

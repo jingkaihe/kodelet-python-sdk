@@ -816,3 +816,82 @@ service.run_sync()
         assert await call(None) == 400
         assert await call("taken") == 409
         print("PASS: Python plugin service called through the server")
+
+
+async def test_real_host_direct_and_service_bound_workspace_rpc(tmp_path: Path) -> None:
+    """Both Web UI endpoints reach the same installed Python companion on 0.11+."""
+
+    async with _running_host(tmp_path, {}) as host:
+        runner = (await host.api("/runners"))["runners"][0]
+        if runner["kodeletVersion"].startswith("0.10."):
+            pytest.skip("runner RPC requires Kodelet 0.11.0")
+        assert runner["workspaceRpc"]
+        companion = tmp_path / "home/.kodelet/plugins/test@sdk/extensions/echo"
+        companion.mkdir(parents=True)
+        executable = companion / "kodelet-extension-echo"
+        executable.write_text(
+            f"""#!{sys.executable}
+import asyncio
+from pathlib import Path
+from kodelet_sdk import Extension, RPCContext
+
+ext = Extension()
+
+@ext.rpc("workspace.echo", version=2)
+async def echo(index: int, ctx: RPCContext) -> list[int | str | None]:
+    if index == 1:
+        await asyncio.sleep(0.1)
+    marker = (Path(ctx.cwd) / "marker").read_text()
+    return [index, marker, ctx.plugin, ctx.runner_id, ctx.user_id, ctx.conversation_id]
+
+ext.run_sync()
+"""
+        )
+        executable.chmod(0o700)
+        plugin = tmp_path / "plugin"
+        plugin.mkdir()
+        service = plugin / "service.py"
+        service.write_text(
+            f"""#!{sys.executable}
+import asyncio
+from kodelet_sdk.service import ForbiddenError, Service
+
+service = Service()
+
+@service.method("batch")
+async def batch(_input, ctx):
+    if ctx.runner is None:
+        raise ForbiddenError()
+    return await asyncio.gather(*(ctx.runner.call("workspace.echo", i) for i in range(1, 41)))
+
+service.run_sync()
+"""
+        )
+        service.chmod(0o700)
+        manifest = {
+            "name": "probe", "apiVersion": 1,
+            "service": {"transport": "stdio", "command": str(service)},
+            "runnerRpc": {
+                "extension": "test@sdk/echo", "version": 2, "methods": ["workspace.echo"],
+            },
+        }
+        (plugin / "plugin.json").write_text(json.dumps(manifest))
+        (plugin / "index.js").write_text("export default function activate() {}\n")
+        await host.cli("web-plugin", "install", "--trust", str(plugin))
+        installed = (await host.api("/web-plugins"))["plugins"][0]
+        base = f"/web-plugins/probe/{installed['digest']}"
+        draft = tmp_path / "draft"
+        draft.mkdir()
+        (draft / "marker").write_text("only on runner")
+        target = {
+            "kind": "draft", "runnerId": runner["id"], "generation": runner["generation"],
+            "draftId": "sdk-draft", "cwd": str(draft),
+        }
+        expected = ["only on runner", "probe", runner["id"], "token", None]
+        direct = {"target": target, "method": "workspace.echo", "input": 0}
+        assert await host.api(f"{base}/runner-rpc", direct) == {"result": [0, *expected]}
+        assert await host.api(f"{base}/runner-rpc", {**direct, "input": "0"}) == 400
+        assert await host.api(f"{base}/rpc", {"method": "batch"}) == 403
+        result = await host.api(f"{base}/rpc", {"target": target, "method": "batch"})
+        assert result == {"result": [[i, *expected] for i in range(1, 41)]}
+        print("PASS: direct runner RPC and 40 concurrent service calls on a bound workspace")

@@ -660,6 +660,31 @@ Copy the executable to the server yourself and give its absolute path in `plugin
 
 The service runs as the server's OS user, for all users, one call at a time with a limit of 30 seconds. Authorize with `ctx.user_id`, `ctx.roles`, and the optional `ctx.project_id`, not with identity from the input. Raise `ForbiddenError()` or `ConflictError(message)` to tell the caller why a call failed; they see other errors only as "plugin service failed". Tracebacks and `print()` go to stderr, which Kodelet 0.10.0 discards, so log to a file under `ctx.data_dir` if you need to. `ServiceDatabase` keeps JSON values in `kv.sqlite` under `ctx.data_dir`: `db.user(ctx)` for each user, and `db.project(ctx)` for each user in the selected project.
 
+### Calling the runner from a service
+
+With Kodelet 0.11.0 or later, declare both `service` and [`runnerRpc`](#runner-rpc-for-web-plugins) in the same manifest. When `workspace?.service` exists, calling `await workspace.service.call("workspace.label", {})` grants access to the selected workspace for **one request**. Ordinary `api.service.call(...)` never grants access. Add the following to the service above, before `service.run_sync()`:
+
+```python
+from kodelet_sdk import TypeAdapter
+from kodelet_sdk.service import ForbiddenError, RunnerError
+
+
+@service.method("workspace.label")
+async def workspace_label(_input, ctx: ServiceContext) -> str:
+    if ctx.runner is None:
+        raise ForbiddenError()
+    try:
+        value = await ctx.runner.call("workspace.name", {})
+    except RunnerError as exc:
+        if exc.code == "forbidden":
+            raise ForbiddenError() from None
+        raise
+    workspace = TypeAdapter(str).validate_python(value, strict=True)
+    return f"{db.user(ctx).get('name', 'Guest')} — {workspace}"
+```
+
+Use `asyncio.gather` for independent calls. The SDK queues work beyond the daemon's concurrency limit (currently four, one if unspecified) and matches replies by ID. There is no total call cap, but every call shares the original 30-second deadline. Await dependent operations in order, especially writes, and don't retry automatically. A `RunnerError` is private to the service; its `code` is a string such as `"busy"` or `"stale_target"`. Don't save the handle or use it for background work. `project_id` scopes storage, not the workspace.
+
 ## Testing extensions
 
 Test handlers without a subprocess:
