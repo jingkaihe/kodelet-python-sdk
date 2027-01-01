@@ -7,10 +7,19 @@ from typing import Any, TypeAlias
 from pydantic import BaseModel, TypeAdapter
 
 JSONSchema: TypeAlias = Mapping[str, Any]
-ToolInputSchema: TypeAlias = type[BaseModel] | TypeAdapter[Any] | JSONSchema | None
+RPCSchema: TypeAlias = type[BaseModel] | TypeAdapter[Any]
+ToolInputSchema: TypeAlias = RPCSchema | JSONSchema | None
 SchemaLike: TypeAlias = ToolInputSchema
 
 _DEFAULT_JSON_SCHEMA: dict[str, Any] = {"type": "object", "additionalProperties": True}
+
+
+def validation_adapter(schema: RPCSchema) -> TypeAdapter[Any]:
+    """Return a validator, never a declaration-only JSON schema."""
+
+    if schema is None or isinstance(schema, Mapping):
+        raise ValueError("Validation requires Pydantic model or TypeAdapter schemas")
+    return schema if isinstance(schema, TypeAdapter) else TypeAdapter(schema)
 
 
 class SchemaAdapter:
@@ -18,10 +27,7 @@ class SchemaAdapter:
         self._schema = schema
         self._adapter: TypeAdapter[Any] | None = None
         if schema is not None and not isinstance(schema, Mapping):
-            if isinstance(schema, TypeAdapter):
-                self._adapter = schema
-            else:
-                self._adapter = TypeAdapter(schema)
+            self._adapter = validation_adapter(schema)
 
     @property
     def has_validation(self) -> bool:
@@ -35,14 +41,9 @@ class SchemaAdapter:
             return {str(key): value for key, value in self._schema.items()}
         return dict(_DEFAULT_JSON_SCHEMA)
 
-    def validate(self, value: Any) -> Any:
-        if value is None and not isinstance(self._schema, Mapping):
+    def validate(self, value: Any, *, preserve_null: bool = False) -> Any:
+        if value is None and not preserve_null and not isinstance(self._schema, Mapping):
             value = {}
-        return self.validate_value(value)
-
-    def validate_value(self, value: Any) -> Any:
-        """Validate one JSON value, preserving an explicit null."""
-
         return self._adapter.validate_python(value) if self._adapter is not None else value
 
 

@@ -771,12 +771,31 @@ async def test_real_host_panels_cards_buttons_and_server_extension(tmp_path: Pat
             await client.close()
 
 
-async def test_real_host_calls_a_python_plugin_service(tmp_path: Path) -> None:
-    plugin = tmp_path / "plugin"
-    plugin.mkdir()
+def _python_executable(path: Path, source: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!{sys.executable}\n{source}")
+    path.chmod(0o700)
+
+
+async def _install_service(host: _Host, source: str, **bindings: Any) -> str:
+    plugin = host.root / "plugin"
     service = plugin / "service.py"
-    service.write_text(
-        f"""#!{sys.executable}
+    _python_executable(service, source)
+    (plugin / "index.js").write_text("export default function activate() {}\n")
+    manifest = {
+        "name": "notebook", "apiVersion": 1,
+        "service": {"transport": "stdio", "command": str(service)}, **bindings,
+    }
+    (plugin / "plugin.json").write_text(json.dumps(manifest))
+    # 0.10 requires the second flag; 0.11 covers service and runner with --trust.
+    flags = ["--trust"] if bindings else ["--trust", "--trust-service"]
+    await host.cli("web-plugin", "install", *flags, str(plugin))
+    installed = (await host.api("/web-plugins"))["plugins"][0]
+    return f"/web-plugins/notebook/{installed['digest']}"
+
+
+async def test_real_host_calls_a_python_plugin_service(tmp_path: Path) -> None:
+    source = """
 from kodelet_sdk import BaseModel
 from kodelet_sdk.service import ConflictError, Service, ServiceContext, ServiceDatabase
 
@@ -798,19 +817,12 @@ def set_name(input: Name, ctx: ServiceContext) -> str:
 
 service.run_sync()
 """
-    )
-    service.chmod(0o700)
-    (plugin / "index.js").write_text("export default function activate() {}\n")
-    transport = {"transport": "stdio", "command": str(service)}
-    manifest = {"name": "notebook", "apiVersion": 1, "service": transport}
-    (plugin / "plugin.json").write_text(json.dumps(manifest))
-    async with _running_host(tmp_path / "host", {}) as host:
-        await host.cli("web-plugin", "install", "--trust", "--trust-service", str(plugin))
-        installed = (await host.api("/web-plugins"))["plugins"][0]
+    async with _running_host(tmp_path, {}) as host:
+        base = await _install_service(host, source)
 
         async def call(name: Any) -> Any:
             body = {"method": "name.set", "params": {"name": name}}
-            return await host.api(f"/web-plugins/notebook/{installed['digest']}/rpc", body)
+            return await host.api(f"{base}/rpc", body)
 
         assert await call("Ada") == {"result": "Ada"}
         assert await call(None) == 400
@@ -826,11 +838,9 @@ async def test_real_host_direct_and_service_bound_workspace_rpc(tmp_path: Path) 
         if runner["kodeletVersion"].startswith("0.10."):
             pytest.skip("runner RPC requires Kodelet 0.11.0")
         assert runner["workspaceRpc"]
-        companion = tmp_path / "home/.kodelet/plugins/test@sdk/extensions/echo"
-        companion.mkdir(parents=True)
-        executable = companion / "kodelet-extension-echo"
-        executable.write_text(
-            f"""#!{sys.executable}
+        _python_executable(
+            tmp_path / "home/.kodelet/plugins/test@sdk/extensions/echo/kodelet-extension-echo",
+            """
 import asyncio
 from pathlib import Path
 from kodelet_sdk import Extension, RPCContext
@@ -847,12 +857,7 @@ async def echo(index: int, ctx: RPCContext) -> list[int | str | None]:
 ext.run_sync()
 """
         )
-        executable.chmod(0o700)
-        plugin = tmp_path / "plugin"
-        plugin.mkdir()
-        service = plugin / "service.py"
-        service.write_text(
-            f"""#!{sys.executable}
+        source = """
 import asyncio
 from kodelet_sdk.service import ForbiddenError, Service
 
@@ -866,20 +871,10 @@ async def batch(_input, ctx):
 
 service.run_sync()
 """
+        base = await _install_service(
+            host, source,
+            runnerRpc={"extension": "test@sdk/echo", "version": 2, "methods": ["workspace.echo"]},
         )
-        service.chmod(0o700)
-        manifest = {
-            "name": "probe", "apiVersion": 1,
-            "service": {"transport": "stdio", "command": str(service)},
-            "runnerRpc": {
-                "extension": "test@sdk/echo", "version": 2, "methods": ["workspace.echo"],
-            },
-        }
-        (plugin / "plugin.json").write_text(json.dumps(manifest))
-        (plugin / "index.js").write_text("export default function activate() {}\n")
-        await host.cli("web-plugin", "install", "--trust", str(plugin))
-        installed = (await host.api("/web-plugins"))["plugins"][0]
-        base = f"/web-plugins/probe/{installed['digest']}"
         draft = tmp_path / "draft"
         draft.mkdir()
         (draft / "marker").write_text("only on runner")
@@ -887,7 +882,7 @@ service.run_sync()
             "kind": "draft", "runnerId": runner["id"], "generation": runner["generation"],
             "draftId": "sdk-draft", "cwd": str(draft),
         }
-        expected = ["only on runner", "probe", runner["id"], "token", None]
+        expected = ["only on runner", "notebook", runner["id"], "token", None]
         direct = {"target": target, "method": "workspace.echo", "input": 0}
         assert await host.api(f"{base}/runner-rpc", direct) == {"result": [0, *expected]}
         assert await host.api(f"{base}/runner-rpc", {**direct, "input": "0"}) == 400

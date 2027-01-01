@@ -145,7 +145,7 @@ from .context import (
 )
 from .execution import ExecutionOptions
 from .runtime import run_extension
-from .schemas import JSONSchema, ToolInputSchema
+from .schemas import JSONSchema, RPCSchema, ToolInputSchema
 from .task_progress import (
     TaskActivity,
     TaskActivityLabeler,
@@ -162,7 +162,7 @@ from .task_progress import (
 )
 from .template import render_template
 from .test_harness import ExtensionTestHarness, create_test_harness
-from .workspace_rpc import RPCContext, RPCSchema
+from .workspace_rpc import RPCContext
 
 ExtensionHost = Extension
 Pydantic = pydantic

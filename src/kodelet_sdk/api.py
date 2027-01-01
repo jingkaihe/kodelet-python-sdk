@@ -44,8 +44,8 @@ from .context import (
     create_tool_context,
 )
 from .execution import ExtensionProfileOptions
-from .schemas import JSONSchema, SchemaAdapter, SchemaLike, infer_schema_from_callable
-from .workspace_rpc import RPCHandler, RPCSchema, WorkspaceRPC
+from .schemas import JSONSchema, RPCSchema, SchemaAdapter, SchemaLike, infer_schema_from_callable
+from .workspace_rpc import RPCHandler, RPCRegistration
 
 _MISSING = object()
 
@@ -485,7 +485,7 @@ class Extension:
         self._tool_cards: dict[str, dict[str, Any]] = {}
         self._composer_buttons: dict[str, dict[str, Any]] = {}
         self._profiles: dict[str, dict[str, Any]] = {}
-        self._workspace_rpc = WorkspaceRPC(self._initialize_metadata)
+        self._rpc_methods: dict[str, RPCRegistration] = {}
         self._tools: dict[str, ToolRegistration] = {}
         self._commands_by_name: dict[str, CommandRegistration] = {}
         self._command_registrations: list[CommandRegistration] = []
@@ -682,7 +682,13 @@ class Extension:
                 :class:`RPCContext`. Return one JSON value, not a tool result.
         """
 
-        self._workspace_rpc.register(name, version, input_schema, output_schema, execute)
+        if self._init_state.done:
+            raise ValueError("Cannot register RPC methods after initialization")
+        if name in self._rpc_methods:
+            raise ValueError(f"Duplicate RPC registration: {name}")
+        self._rpc_methods[name] = RPCRegistration(
+            name, version, input_schema, output_schema, execute
+        )
 
     def rpc(
         self,

@@ -293,7 +293,7 @@ class ExtensionMessageDispatcher:
     Args:
         host: Extension instance owned by this connection.
         host_client: Reverse-RPC client and response transport for the connection.
-        workspace_rpc: Only the installed stdio server supplies this dispatcher.
+        installed: Only the installed stdio server can negotiate workspace RPC.
         on_error: Optional synchronous callback for asynchronous dispatch/send
             failures. Handler exceptions become JSON-RPC error responses instead.
             Without a callback, failures go to the event loop exception handler.
@@ -304,12 +304,12 @@ class ExtensionMessageDispatcher:
         host: Extension,
         host_client: StdioHostRPCClient,
         *,
-        workspace_rpc: WorkspaceRPC | None = None,
+        installed: bool = False,
         on_error: Callable[[Exception], None] | None = None,
     ) -> None:
         self._host = host
         self._host_client = host_client
-        self._available_rpc = workspace_rpc
+        self._can_negotiate_rpc = installed
         self._workspace_rpc: WorkspaceRPC | None = None
         self._on_error = on_error
         self._pending_tasks: set[asyncio.Task[None]] = set()
@@ -351,14 +351,12 @@ class ExtensionMessageDispatcher:
 
         # Pin the mode before scheduling any initialization hooks. A subsequent
         # initialize cannot repurpose an agent connection as a runner companion.
-        if method == "extension.initialize" and self._available_rpc is not None:
-            params = message.get("params")
-            caps = params.get("capabilities") if isinstance(params, Mapping) else None
-            rpc = caps.get("workspaceRpc") if isinstance(caps, Mapping) else None
-            version = rpc.get("version") if isinstance(rpc, Mapping) else None
-            if type(version) is int and version == 1:
-                self._workspace_rpc = self._available_rpc
-            self._available_rpc = None
+        if method == "extension.initialize" and self._can_negotiate_rpc:
+            self._can_negotiate_rpc = False
+            match message.get("params"):
+                case {"capabilities": {"workspaceRpc": {"version": version}}}:
+                    if type(version) is int and version == 1:
+                        self._workspace_rpc = WorkspaceRPC(self._host)
 
         previous = self._request_states.get(request_id)
         if previous is not None:
@@ -499,7 +497,7 @@ async def run_stdio_server(
 
 async def _serve(host: Extension, reader: BinaryReader, writer: BinaryWriter) -> None:
     host_client = StdioHostRPCClient(writer)
-    dispatcher = ExtensionMessageDispatcher(host, host_client, workspace_rpc=host._workspace_rpc)
+    dispatcher = ExtensionMessageDispatcher(host, host_client, installed=True)
     try:
         while True:
             payload = await asyncio.to_thread(read_frame, reader)

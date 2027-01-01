@@ -99,18 +99,12 @@ def _runner_reply(frame: bytes | None) -> dict[str, Any]:
     if not frame or len(frame) > _MAX_MESSAGE_BYTES:
         raise ValueError
     reply = json.loads(frame.decode("utf-8"))
-    if not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0":
-        raise ValueError
-    if reply.keys() == {"jsonrpc", "id", "result"}:
-        return reply
-    error = reply.get("error")
-    if (
-        reply.keys() == {"jsonrpc", "id", "error"}
-        and isinstance(error, dict)
-        and error.get("code") == -32000
-        and error.get("message") in _RUNNER_ERRORS
-    ):
-        return reply
+    match reply:
+        case {"jsonrpc": "2.0", "id": str(), "result": _} if len(reply) == 3:
+            return reply
+        case {"jsonrpc": "2.0", "id": str(), "error": {"code": -32000, "message": code}}:
+            if len(reply) == 3 and code in _RUNNER_ERRORS:
+                return reply
     raise ValueError
 
 
@@ -121,13 +115,12 @@ class ServiceRunner:
         self, outer: str, limit: int, source: BinaryReader, output: BinaryWriter, deadline: float,
     ) -> None:
         self._outer = outer
-        self._limit = limit
+        self._slots = asyncio.Semaphore(limit)
         self._source = source
         self._output = output
         self._deadline = deadline
         self._sequence = 0
-        self._closed = False
-        self._queued: deque[tuple[str, Any, asyncio.Future[Any]]] = deque()
+        self._closed: str | None = None
         self._pending: dict[str, asyncio.Future[Any]] = {}
         self._outgoing: deque[bytes] = deque()
         self._reader: asyncio.Task[None] | None = None
@@ -146,35 +139,32 @@ class ServiceRunner:
 
         if self._closed:
             raise RunnerError("stale_target")
-        future = asyncio.get_running_loop().create_future()
-        self._queued.append((method, input, future))
-        self._flush()
-        return await future
-
-    def _flush(self) -> None:
-        while self._queued and len(self._pending) < self._limit:
-            method, value, future = self._queued.popleft()
-            if future.cancelled():
-                continue
-            if asyncio.get_running_loop().time() >= self._deadline:
-                future.set_exception(RunnerError("timeout"))
-                continue
+        # Queue before encoding. Once sent, only a reply can free the slot,
+        # even when the waiting task is cancelled.
+        await self._slots.acquire()
+        loop = asyncio.get_running_loop()
+        try:
+            if self._closed:
+                raise RunnerError(self._closed)
+            if loop.time() >= self._deadline:
+                raise RunnerError("timeout")
             request_id = f"{self._outer}:{self._sequence + 1}"
-            try:
-                frame = _runner_request(request_id, method, value)
-            except RunnerError as exc:
-                future.set_exception(exc)
-                continue
-            self._sequence += 1
-            self._pending[request_id] = future
-            self._outgoing.append(frame)
+            frame = _runner_request(request_id, method, input)
+        except RunnerError:
+            self._slots.release()
+            raise
+        self._sequence += 1
+        future = loop.create_future()
+        self._pending[request_id] = future
+        self._outgoing.append(frame)
 
         # One reader and one ordered writer. Waiting for a large write before
         # reading can deadlock if the daemon is itself writing a large reply.
-        if self._outgoing and (self._writer is None or self._writer.done()):
+        if self._writer is None or self._writer.done():
             self._writer = asyncio.create_task(self._write_requests())
-        if self._pending and (self._reader is None or self._reader.done()):
+        if self._reader is None or self._reader.done():
             self._reader = asyncio.create_task(self._read_replies())
+        return await future
 
     async def _write_requests(self) -> None:
         try:
@@ -188,26 +178,21 @@ class ServiceRunner:
             while self._pending:
                 reply = _runner_reply(await asyncio.to_thread(_read_frame, self._source))
                 future = self._pending.pop(reply["id"])
-                if not future.done():
-                    if "error" in reply:
-                        future.set_exception(RunnerError(reply["error"]["message"]))
-                    else:
-                        future.set_result(reply["result"])
-                self._flush()
+                self._slots.release()
+                if future.cancelled():
+                    continue
+                if "error" in reply:
+                    future.set_exception(RunnerError(reply["error"]["message"]))
+                else:
+                    future.set_result(reply["result"])
         except Exception:
             # Unknown or repeated IDs make further correlation unsafe.
             self._fail()
 
-    def _stop_queue(self, code: str) -> None:
-        self._closed = True
-        while self._queued:
-            _, _, future = self._queued.popleft()
-            if not future.done():
-                future.set_exception(RunnerError(code))
-
     def _fail(self, code: str = "failed") -> None:
-        self._stop_queue(code)
+        self._closed = code
         for future in self._pending.values():
+            self._slots.release()
             if not future.done():
                 future.set_exception(RunnerError(code))
         self._pending.clear()
@@ -215,7 +200,7 @@ class ServiceRunner:
     async def _close(self) -> None:
         # Revoke first, then drain sent calls (including cancelled waiters)
         # before the outer request loop can consume another line.
-        self._stop_queue("stale_target")
+        self._closed = self._closed or "stale_target"
         tasks = [task for task in (self._writer, self._reader) if task and not task.done()]
         if tasks:
             remaining = self._deadline - asyncio.get_running_loop().time()
@@ -386,7 +371,7 @@ class Service:
         if method is None:
             raise ServiceError(-32601, "Method not found")
         try:
-            value = method.schema.validate_value(input)
+            value = method.schema.validate(input, preserve_null=True)
         except ValidationError:
             raise ServiceError(-32602, "Invalid input") from None
         return to_plain(await maybe_await(method.handler(value, ctx)), exclude_none=False)
